@@ -5,16 +5,18 @@ use crate::ui_components::scrollbar::draw_scrollbar;
 use crate::ui_components::toggle::draw_toggle;
 use crate::utils::{format_bytes};
 use crate::window_manager::InputEvent;
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect, Vec2, View, label_width};
+use crate::input::{Input, KeyCode};
 use super::tooltip::{queue_tooltip, settings_tooltip_ready, wrap_text};
 
 pub fn draw_settings_overlay(
-    d: &mut RaylibDrawHandle,
+    d: &mut Canvas,
+    input: &Input,
     screen_width: i32,
     screen_height: i32,
     alpha_factor: f32, // Linear timer 0.0 to 1.0
     input_event: Option<InputEvent>,
-    mouse_pos: Vector2,
+    mouse_pos: Vec2,
     is_mouse_down: bool,
     is_tick_based: &mut bool,
     tick_based_animation: f32,
@@ -85,26 +87,19 @@ pub fn draw_settings_overlay(
     engine_settings: &mut std::collections::HashMap<String, crate::audio_engine::EngineSettingValue>,
     engine_setting_sliders: &mut std::collections::HashMap<String, NumericSliderState>,
 ) -> bool {
-    // Capture text-entry input before entering drawing modes.
-    let mut numeric_typed = Vec::new();
-    while let Some(ch) = d.get_char_pressed() {
-        numeric_typed.push(ch);
-    }
-    // Editing keys repeat while held.
-    let pressed = |d: &RaylibDrawHandle, key| d.is_key_pressed(key) || d.is_key_pressed_repeat(key);
-    let numeric_backspace = pressed(d, KeyboardKey::KEY_BACKSPACE);
-    let numeric_delete = pressed(d, KeyboardKey::KEY_DELETE);
-    let numeric_left = pressed(d, KeyboardKey::KEY_LEFT);
-    let numeric_right = pressed(d, KeyboardKey::KEY_RIGHT);
-    let numeric_home = d.is_key_pressed(KeyboardKey::KEY_HOME);
-    let numeric_end = d.is_key_pressed(KeyboardKey::KEY_END);
-    let numeric_enter = d.is_key_pressed(KeyboardKey::KEY_ENTER);
-    let numeric_kp_enter = d.is_key_pressed(KeyboardKey::KEY_KP_ENTER);
-    let numeric_escape = d.is_key_pressed(KeyboardKey::KEY_ESCAPE);
-    let numeric_shift =
-        d.is_key_down(KeyboardKey::KEY_LEFT_SHIFT) || d.is_key_down(KeyboardKey::KEY_RIGHT_SHIFT);
-    let numeric_control = d.is_key_down(KeyboardKey::KEY_LEFT_CONTROL)
-        || d.is_key_down(KeyboardKey::KEY_RIGHT_CONTROL);
+    // Text-entry input. Editing keys repeat while held.
+    let numeric_typed = input.typed().to_vec();
+    let numeric_backspace = input.key_typed(KeyCode::Backspace);
+    let numeric_delete = input.key_typed(KeyCode::Delete);
+    let numeric_left = input.key_typed(KeyCode::ArrowLeft);
+    let numeric_right = input.key_typed(KeyCode::ArrowRight);
+    let numeric_home = input.key_pressed(KeyCode::Home);
+    let numeric_end = input.key_pressed(KeyCode::End);
+    let numeric_enter = input.key_pressed(KeyCode::Enter);
+    let numeric_kp_enter = input.key_pressed(KeyCode::NumpadEnter);
+    let numeric_escape = input.key_pressed(KeyCode::Escape);
+    let numeric_shift = input.shift();
+    let numeric_control = input.ctrl();
 
     // Ease-out cubic: 1 - (1 - t)^3
     let eased_t = 1.0 - (1.0 - alpha_factor).powi(3);
@@ -113,15 +108,11 @@ pub fn draw_settings_overlay(
     let scale = 0.95 + 0.05 * eased_t;
     let panel_width = (screen_width as f32 - 32.0).clamp(400.0, 720.0);
     let panel_height = (screen_height as f32 - 32.0).clamp(350.0, 760.0);
-    let camera = Camera2D {
-        target: Vector2::new(panel_width / 2.0, panel_height / 2.0),
-        offset: Vector2::new(screen_width as f32 / 2.0, screen_height as f32 / 2.0),
-        rotation: 0.0,
-        zoom: scale,
-    };
+    let screen_center = Vec2::new(screen_width as f32 / 2.0, screen_height as f32 / 2.0);
+    let view = View::centered(panel_width, panel_height, screen_center, scale);
 
     let mut close_clicked = false;
-    let panel_rect = Rectangle::new(0.0, 0.0, panel_width, panel_height);
+    let panel_rect = Rect::new(0.0, 0.0, panel_width, panel_height);
     let border_color = Color::new(0, 135, 200, (255.0 * eased_t) as u8);
     let text_color = Color::new(240, 240, 240, (255.0 * eased_t) as u8);
 
@@ -167,39 +158,33 @@ pub fn draw_settings_overlay(
     let mut layout = &mut left_layout;
     let mut column_x = 20.0;
     // Per row: (area in panel space, description shown on hover).
-    let mut tips: Vec<(Rectangle, &'static str)> = Vec::new();
+    let mut tips: Vec<(Rect, &'static str)> = Vec::new();
 
     {
-        let mut d2d = d.begin_mode2D(camera);
+        let mut d2d = d.view(view);
         // Program time, shared by the S16 warning popup and its countdown.
-        let frame_time = d2d.get_time();
+        let frame_time = input.time();
 
         // Panel Background and Border
         let bg_color = Color::new(45, 45, 48, (255.0 * eased_t) as u8);
-        d2d.draw_rectangle_rec(panel_rect, bg_color);
-        d2d.draw_rectangle_lines_ex(panel_rect, 1.0, border_color);
+        d2d.fill_rect(panel_rect, bg_color);
+        d2d.stroke_rect(panel_rect, 1.0, border_color);
 
-        let font = d2d.get_font_default();
         let spacing = 1.0;
 
         // Title (outside scroll area)
-        d2d.draw_text_ex(
-            &font,
+        d2d.text(
             "Settings",
-            Vector2::new(20.0, 20.0),
+            Vec2::new(20.0, 20.0),
             24.0,
             spacing,
             text_color,
         );
 
-        let mouse_world_x = (mouse_pos.x - camera.offset.x) / scale + camera.target.x;
-        let mouse_world_y = (mouse_pos.y - camera.offset.y) / scale + camera.target.y;
-        let mouse_world_pos = Vector2::new(mouse_world_x, mouse_world_y);
+        let mouse_world_pos = view.to_local(mouse_pos);
 
         let mut click_pos = if let Some(InputEvent::MouseDown(p)) = input_event {
-            let mouse_world_x = (p.x as f32 - camera.offset.x) / scale + camera.target.x;
-            let mouse_world_y = (p.y as f32 - camera.offset.y) / scale + camera.target.y;
-            Some(Vector2::new(mouse_world_x, mouse_world_y))
+            Some(view.to_local(Vec2::new(p.x as f32, p.y as f32)))
         } else {
             None
         };
@@ -220,7 +205,7 @@ pub fn draw_settings_overlay(
 
         // Wheel scrolling is applied after the controls are drawn, unless one of
         // them (a numeric slider's value box) used the wheel itself.
-        let scroll_area_rect = Rectangle::new(0.0, content_top, panel_rect.width, viewport_height);
+        let scroll_area_rect = Rect::new(0.0, content_top, panel_rect.width, viewport_height);
         let mut wheel_consumed = false;
 
         let sy = |y: f32| y - *scroll_y;
@@ -231,26 +216,18 @@ pub fn draw_settings_overlay(
             bottom >= content_top && top <= content_bottom
         };
 
-        // Scissor: clip scrollable content to the content area
+        // Clip scrollable content to the content area
         {
             let mut midi_ev_mode_combo_rect = None;
             let mut audio_engine_combo_rect = None;
-            let clip_tl = d2d.get_world_to_screen2D(Vector2::new(0.0, content_top), camera);
-            let clip_br =
-                d2d.get_world_to_screen2D(Vector2::new(panel_rect.width, content_bottom), camera);
-            let sx = clip_tl.x as i32;
-            let sy_scissor = clip_tl.y as i32;
-            let sw = (clip_br.x - clip_tl.x) as i32;
-            let sh = (clip_br.y - clip_tl.y) as i32;
-            let mut d_scissor = d2d.begin_scissor_mode(sx, sy_scissor, sw, sh);
+            let mut d_scissor = d2d.clip(scroll_area_rect);
 
             // Label for the section
             let y = layout.next(18.0);
             if is_visible(sy(y), 18.0) {
-                d_scissor.draw_text_ex(
-                    &font,
+                d_scissor.text(
                     "Rendering:",
-                    Vector2::new(column_x, sy(y)),
+                    Vec2::new(column_x, sy(y)),
                     18.0,
                     spacing,
                     text_color,
@@ -259,8 +236,8 @@ pub fn draw_settings_overlay(
 
             // Render Mode Toggle
             let y = layout.next(30.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), "Scroll the piano roll by beats instead of by time. Notes keep the same spacing when the tempo changes, so fast sections don't squash together."));
-            let toggle_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            tips.push((Rect::new(column_x, sy(y), column_width, 30.0), "Scroll the piano roll by beats instead of by time. Notes keep the same spacing when the tempo changes, so fast sections don't squash together."));
+            let toggle_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(toggle_rect.y, toggle_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -279,10 +256,10 @@ pub fn draw_settings_overlay(
             // Beat Bounce pulses only the piano-roll zoom at the selected note interval.
             let y = layout.next(30.0);
             tips.push((
-                Rectangle::new(column_x, sy(y), column_width, 30.0),
+                Rect::new(column_x, sy(y), column_width, 30.0),
                 "Pulse the piano roll's zoom in time with the song's tempo.",
             ));
-            let beat_bounce_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            let beat_bounce_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(beat_bounce_rect.y, beat_bounce_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -301,7 +278,7 @@ pub fn draw_settings_overlay(
             if *beat_bounce_enabled {
                 let y = layout.next(52.0);
                 tips.push((
-                    Rectangle::new(column_x, sy(y), column_width, 52.0),
+                    Rect::new(column_x, sy(y), column_width, 52.0),
                     "How far the piano roll zooms in on each pulse. 0 turns the pulse off.",
                 ));
                 if is_visible(sy(y), 52.0) {
@@ -324,7 +301,7 @@ pub fn draw_settings_overlay(
                     };
                     wheel_consumed |= draw_u32_numeric_slider(
                         &mut d_scissor,
-                        Rectangle::new(column_x, sy(y), column_width, 52.0),
+                        Rect::new(column_x, sy(y), column_width, 52.0),
                         "Beat Bounce Amount (%)",
                         beat_bounce_amount,
                         0,
@@ -338,7 +315,7 @@ pub fn draw_settings_overlay(
                 }
 
                 let y = layout.next(52.0);
-                tips.push((Rectangle::new(column_x, sy(y), column_width, 52.0), "How often it pulses: 4 = every quarter note, 8 = every eighth note, and so on."));
+                tips.push((Rect::new(column_x, sy(y), column_width, 52.0), "How often it pulses: 4 = every quarter note, 8 = every eighth note, and so on."));
                 if is_visible(sy(y), 52.0) {
                     let input = NumericSliderInput {
                         click_pos,
@@ -359,7 +336,7 @@ pub fn draw_settings_overlay(
                     };
                     wheel_consumed |= draw_u32_numeric_slider(
                         &mut d_scissor,
-                        Rectangle::new(column_x, sy(y), column_width, 52.0),
+                        Rect::new(column_x, sy(y), column_width, 52.0),
                         "Beat Interval (1/N Note)",
                         beat_bounce_note_value,
                         1,
@@ -374,10 +351,10 @@ pub fn draw_settings_overlay(
 
                 let y = layout.next(30.0);
                 tips.push((
-                    Rectangle::new(column_x, sy(y), column_width, 30.0),
+                    Rect::new(column_x, sy(y), column_width, 30.0),
                     "Pulse halfway between beats instead of on them.",
                 ));
-                let offbeat_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+                let offbeat_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
                 if is_visible(offbeat_rect.y, offbeat_rect.height) {
                     if draw_toggle(
                         &mut d_scissor,
@@ -397,10 +374,10 @@ pub fn draw_settings_overlay(
             // Shaking Window Toggle
             let y = layout.next(30.0);
             tips.push((
-                Rectangle::new(column_x, sy(y), column_width, 30.0),
+                Rect::new(column_x, sy(y), column_width, 30.0),
                 "Shake the keyboard window along with the notes being played.",
             ));
-            let shake_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            let shake_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(shake_rect.y, shake_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -418,8 +395,8 @@ pub fn draw_settings_overlay(
 
             // Integrate Keyboard Toggle
             let y = layout.next(30.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), "Show the piano keyboard inside the piano roll window instead of as a separate window."));
-            let integrate_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            tips.push((Rect::new(column_x, sy(y), column_width, 30.0), "Show the piano keyboard inside the piano roll window instead of as a separate window."));
+            let integrate_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(integrate_rect.y, integrate_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -437,8 +414,8 @@ pub fn draw_settings_overlay(
 
             // Fullscreen Piano Roll Toggle
             let y = layout.next(30.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), "Spread the piano roll across the whole application window as a background layer, with the other windows floating above it."));
-            let fullscreen_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            tips.push((Rect::new(column_x, sy(y), column_width, 30.0), "Spread the piano roll across the whole application window as a background layer, with the other windows floating above it."));
+            let fullscreen_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(fullscreen_rect.y, fullscreen_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -456,8 +433,8 @@ pub fn draw_settings_overlay(
 
             // Dock Player Controls to Top Toggle
             let y = layout.next(30.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), "Pin the Player Controls window to the top of the application window, spanning its full width, while the piano roll is fullscreen."));
-            let dock_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            tips.push((Rect::new(column_x, sy(y), column_width, 30.0), "Pin the Player Controls window to the top of the application window, spanning its full width, while the piano roll is fullscreen."));
+            let dock_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(dock_rect.y, dock_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -476,10 +453,10 @@ pub fn draw_settings_overlay(
             // Autoplay on Load Toggle
             let y = layout.next(30.0);
             tips.push((
-                Rectangle::new(column_x, sy(y), column_width, 30.0),
+                Rect::new(column_x, sy(y), column_width, 30.0),
                 "Start playing as soon as a MIDI file finishes loading.",
             ));
-            let autoplay_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            let autoplay_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(autoplay_rect.y, autoplay_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -497,9 +474,9 @@ pub fn draw_settings_overlay(
 
             // Audio engine selector
             let y = layout.next(52.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 52.0), "What makes the sound. KDMAPI sends notes to OmniMIDI as they play. CSynth plays a piano sample set. Prerender engines render ahead into a buffer: smoother on heavy files, but changes take a moment to be heard."));
+            tips.push((Rect::new(column_x, sy(y), column_width, 52.0), "What makes the sound. KDMAPI sends notes to OmniMIDI as they play. CSynth plays a piano sample set. Prerender engines render ahead into a buffer: smoother on heavy files, but changes take a moment to be heard."));
             if is_visible(sy(y), 52.0) {
-                let combo_rect = Rectangle::new(column_x, sy(y), column_width, 52.0);
+                let combo_rect = Rect::new(column_x, sy(y), column_width, 52.0);
                 audio_engine_combo_rect = Some(combo_rect);
                 let was_open = audio_engine_combo.open;
                 draw_combo_box(
@@ -518,15 +495,15 @@ pub fn draw_settings_overlay(
                 // Same click shielding as the EV buffer mode popup below.
                 if let Some(click) = click_pos {
                     let header =
-                        Rectangle::new(combo_rect.x, combo_rect.y + 20.0, combo_rect.width, 28.0);
-                    let popup = Rectangle::new(
+                        Rect::new(combo_rect.x, combo_rect.y + 20.0, combo_rect.width, 28.0);
+                    let popup = Rect::new(
                         header.x,
                         header.y + header.height,
                         header.width,
                         28.0 * crate::audio_engine::EngineSelection::LABELS.len() as f32,
                     );
-                    if header.check_collision_point_rec(click)
-                        || (was_open && popup.check_collision_point_rec(click))
+                    if header.contains(click)
+                        || (was_open && popup.contains(click))
                     {
                         click_pos = None;
                     }
@@ -536,7 +513,7 @@ pub fn draw_settings_overlay(
             // Prerender buffer length; applies immediately.
             {
                 let y = layout.next(52.0);
-                tips.push((Rectangle::new(column_x, sy(y), column_width, 52.0), "How far ahead a prerender engine renders, from 1 second to 10 minutes. More rides out heavy parts but uses more memory. When less than 2 seconds is left, quiet notes are skipped to keep up."));
+                tips.push((Rect::new(column_x, sy(y), column_width, 52.0), "How far ahead a prerender engine renders, from 1 second to 10 minutes. More rides out heavy parts but uses more memory. When less than 2 seconds is left, quiet notes are skipped to keep up."));
                 if is_visible(sy(y), 52.0) {
                     let input = NumericSliderInput {
                         click_pos,
@@ -567,7 +544,7 @@ pub fn draw_settings_overlay(
                     });
                     wheel_consumed |= crate::ui_components::numeric_slider::draw_duration_spinner(
                         &mut d_scissor,
-                        Rectangle::new(column_x, sy(y), column_width, 52.0),
+                        Rect::new(column_x, sy(y), column_width, 52.0),
                         "Max Audio Buffer",
                         if enabled { note.as_deref() } else { None },
                         audio_buffer_secs,
@@ -608,7 +585,7 @@ pub fn draw_settings_overlay(
                         == crate::audio_engine::RenderMode::Prerender;
                     wheel_consumed |= draw_u32_numeric_slider(
                         &mut d_scissor,
-                        Rectangle::new(column_x, sy(y), column_width, 52.0),
+                        Rect::new(column_x, sy(y), column_width, 52.0),
                         "Opus Bitrate",
                         opus_bitrate_kbps,
                         6,
@@ -626,7 +603,7 @@ pub fn draw_settings_overlay(
             #[cfg(debug_assertions)]
             {
                 let y = layout.next(30.0);
-                let visqol_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+                let visqol_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
                 if is_visible(visqol_rect.y, visqol_rect.height) {
                     if draw_toggle(
                         &mut d_scissor,
@@ -650,7 +627,7 @@ pub fn draw_settings_overlay(
                 match def.kind {
                     crate::audio_engine::EngineSettingKind::U32Range { min, max } => {
                         let y = layout.next(52.0);
-                        tips.push((Rectangle::new(column_x, sy(y), column_width, 52.0), def.help));
+                        tips.push((Rect::new(column_x, sy(y), column_width, 52.0), def.help));
                         if is_visible(sy(y), 52.0) {
                             let input = NumericSliderInput {
                                 click_pos,
@@ -680,7 +657,7 @@ pub fn draw_settings_overlay(
                                 .or_default();
                             wheel_consumed |= draw_u32_numeric_slider(
                                 &mut d_scissor,
-                                Rectangle::new(column_x, sy(y), column_width, 52.0),
+                                Rect::new(column_x, sy(y), column_width, 52.0),
                                 def.label,
                                 value,
                                 min,
@@ -695,8 +672,8 @@ pub fn draw_settings_overlay(
                     }
                     crate::audio_engine::EngineSettingKind::Bool => {
                         let y = layout.next(30.0);
-                        tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), def.help));
-                        let rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+                        tips.push((Rect::new(column_x, sy(y), column_width, 30.0), def.help));
+                        let rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
                         if is_visible(rect.y, rect.height) {
                             let crate::audio_engine::EngineSettingValue::Bool(value) = engine_settings
                                 .entry(def.key.to_string())
@@ -730,10 +707,10 @@ pub fn draw_settings_overlay(
             // S16 Clipping Toggle (prerender engines only)
             let y = layout.next(30.0);
             tips.push((
-                Rectangle::new(column_x, sy(y), column_width, 30.0),
+                Rect::new(column_x, sy(y), column_width, 30.0),
                 "Reproduce the old 16-bit output: no limiter, so samples past full scale wrap around and heavy parts fuzz and hiss. Only prerender engines have a limiter to skip.",
             ));
-            let s16_clipping_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            let s16_clipping_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(s16_clipping_rect.y, s16_clipping_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -765,9 +742,9 @@ pub fn draw_settings_overlay(
 
             // Unlimited Output Toggle
             let y = layout.next(30.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), "Send every MIDI event the moment it is due, with no per-frame limit. Most accurate timing, but very heavy files can overload the synth."));
+            tips.push((Rect::new(column_x, sy(y), column_width, 30.0), "Send every MIDI event the moment it is due, with no per-frame limit. Most accurate timing, but very heavy files can overload the synth."));
             let unlimited_output_rect =
-                Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+                Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(unlimited_output_rect.y, unlimited_output_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -792,7 +769,7 @@ pub fn draw_settings_overlay(
             // MIDI events consumed per 60 Hz output frame.
             {
                 let y = layout.next(52.0);
-                tips.push((Rectangle::new(column_x, sy(y), column_width, 52.0), "How many MIDI events can be sent per frame. Larger keeps up with denser files; smaller protects the synth from floods."));
+                tips.push((Rect::new(column_x, sy(y), column_width, 52.0), "How many MIDI events can be sent per frame. Larger keeps up with denser files; smaller protects the synth from floods."));
                 if is_visible(sy(y), 52.0) {
                     let input = NumericSliderInput {
                         click_pos,
@@ -830,7 +807,7 @@ pub fn draw_settings_overlay(
                     };
                     wheel_consumed |= draw_u32_numeric_slider(
                         &mut d_scissor,
-                        Rectangle::new(column_x, sy(y), column_width, 52.0),
+                        Rect::new(column_x, sy(y), column_width, 52.0),
                         label,
                         displayed_value,
                         crate::player::MIN_MIDI_EV_BUFFER_SIZE,
@@ -845,9 +822,9 @@ pub fn draw_settings_overlay(
             }
 
             let y = layout.next(52.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 52.0), "What to do when a file has more events than one frame can send. Legacy: old behaviour, no buffer. Slowdown: playback slows down until it catches up. Catch Up: keeps real time and skips ahead after the backlog."));
+            tips.push((Rect::new(column_x, sy(y), column_width, 52.0), "What to do when a file has more events than one frame can send. Legacy: old behaviour, no buffer. Slowdown: playback slows down until it catches up. Catch Up: keeps real time and skips ahead after the backlog."));
             if is_visible(sy(y), 52.0) {
-                let combo_rect = Rectangle::new(column_x, sy(y), column_width, 52.0);
+                let combo_rect = Rect::new(column_x, sy(y), column_width, 52.0);
                 midi_ev_mode_combo_rect = Some(combo_rect);
                 let was_open = midi_ev_mode_combo.open && !ev_bypassed;
                 draw_combo_box(
@@ -871,15 +848,15 @@ pub fn draw_settings_overlay(
                 // or option list must not continue into controls underneath it.
                 if let Some(click) = click_pos {
                     let header =
-                        Rectangle::new(combo_rect.x, combo_rect.y + 20.0, combo_rect.width, 28.0);
-                    let popup = Rectangle::new(
+                        Rect::new(combo_rect.x, combo_rect.y + 20.0, combo_rect.width, 28.0);
+                    let popup = Rect::new(
                         header.x,
                         header.y + header.height,
                         header.width,
                         28.0 * 3.0,
                     );
-                    if header.check_collision_point_rec(click)
-                        || (was_open && popup.check_collision_point_rec(click))
+                    if header.contains(click)
+                        || (was_open && popup.contains(click))
                     {
                         click_pos = None;
                     }
@@ -889,11 +866,11 @@ pub fn draw_settings_overlay(
             // Pitch Bend Window Toggle
             let y = layout.next(30.0);
             tips.push((
-                Rectangle::new(column_x, sy(y), column_width, 30.0),
+                Rect::new(column_x, sy(y), column_width, 30.0),
                 "Bend the keyboard window's shape with the song's pitch bend.",
             ));
             let pitch_bend_window_rect =
-                Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+                Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(pitch_bend_window_rect.y, pitch_bend_window_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -911,8 +888,8 @@ pub fn draw_settings_overlay(
 
             // Pitch Bend OS Window Movement Toggle
             let y = layout.next(30.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), "Move the whole app window sideways with pitch bend. The three spring settings below control how it moves."));
-            let pb_move_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            tips.push((Rect::new(column_x, sy(y), column_width, 30.0), "Move the whole app window sideways with pitch bend. The three spring settings below control how it moves."));
+            let pb_move_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(pb_move_rect.y, pb_move_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -938,7 +915,7 @@ pub fn draw_settings_overlay(
                 .enumerate()
                 {
                     let y = layout.next(52.0);
-                    tips.push((Rectangle::new(column_x, sy(y), column_width, 52.0), tip));
+                    tips.push((Rect::new(column_x, sy(y), column_width, 52.0), tip));
                     if is_visible(sy(y), 52.0) {
                         let input = NumericSliderInput {
                             click_pos,
@@ -959,7 +936,7 @@ pub fn draw_settings_overlay(
                         };
                         wheel_consumed |= draw_u32_numeric_slider(
                             &mut d_scissor,
-                            Rectangle::new(column_x, sy(y), column_width, 52.0),
+                            Rect::new(column_x, sy(y), column_width, 52.0),
                             label,
                             &mut pitch_bend_spring_parameters[index],
                             min,
@@ -976,8 +953,8 @@ pub fn draw_settings_overlay(
 
             // Pitch Bend Override Toggle
             let y = layout.next(30.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), "Ignore the pitch bend range the file sets and use the PB Multiplier below for every channel."));
-            let pb_override_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            tips.push((Rect::new(column_x, sy(y), column_width, 30.0), "Ignore the pitch bend range the file sets and use the PB Multiplier below for every channel."));
+            let pb_override_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(pb_override_rect.y, pb_override_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -1003,7 +980,7 @@ pub fn draw_settings_overlay(
             if *pitch_bend_override {
                 let y = layout.next(52.0);
                 tips.push((
-                    Rectangle::new(column_x, sy(y), column_width, 52.0),
+                    Rect::new(column_x, sy(y), column_width, 52.0),
                     "The pitch bend range, in semitones, used when PB Range Override is on",
                 ));
                 if is_visible(sy(y), 52.0) {
@@ -1027,7 +1004,7 @@ pub fn draw_settings_overlay(
                     let mut multiplier = *pitch_bend_multiplier as u32;
                     wheel_consumed |= draw_u32_numeric_slider(
                         &mut d_scissor,
-                        Rectangle::new(column_x, sy(y), column_width, 52.0),
+                        Rect::new(column_x, sy(y), column_width, 52.0),
                         "PB Multiplier",
                         &mut multiplier,
                         1,
@@ -1051,10 +1028,9 @@ pub fn draw_settings_overlay(
             // Parsing section label
             let y = layout.next(18.0);
             if is_visible(sy(y), 18.0) {
-                d_scissor.draw_text_ex(
-                    &font,
+                d_scissor.text(
                     "Parsing:",
-                    Vector2::new(column_x, sy(y)),
+                    Vec2::new(column_x, sy(y)),
                     18.0,
                     spacing,
                     text_color,
@@ -1064,7 +1040,7 @@ pub fn draw_settings_overlay(
             // Parse Threads slider: 1..=hardware threads. Applies to the next load.
             {
                 let y = layout.next(52.0);
-                tips.push((Rectangle::new(column_x, sy(y), column_width, 52.0), "CPU threads used to load a MIDI file. More loads faster. Takes effect on the next load."));
+                tips.push((Rect::new(column_x, sy(y), column_width, 52.0), "CPU threads used to load a MIDI file. More loads faster. Takes effect on the next load."));
                 if is_visible(sy(y), 52.0) {
                     let input = NumericSliderInput {
                         click_pos,
@@ -1085,7 +1061,7 @@ pub fn draw_settings_overlay(
                     };
                     wheel_consumed |= draw_u32_numeric_slider(
                         &mut d_scissor,
-                        Rectangle::new(column_x, sy(y), column_width, 52.0),
+                        Rect::new(column_x, sy(y), column_width, 52.0),
                         "Parse Threads",
                         parse_threads,
                         1,
@@ -1108,10 +1084,9 @@ pub fn draw_settings_overlay(
             // Statistics section label
             let y = layout.next(18.0);
             if is_visible(sy(y), 18.0) {
-                d_scissor.draw_text_ex(
-                    &font,
+                d_scissor.text(
                     "Statistics:",
-                    Vector2::new(column_x, sy(y)),
+                    Vec2::new(column_x, sy(y)),
                     18.0,
                     spacing,
                     text_color,
@@ -1120,8 +1095,8 @@ pub fn draw_settings_overlay(
 
             // Show Statistics toggle
             let y = layout.next(30.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), "Show the stats panel in the top-right corner: notes per second, note count, BPM, and for prerender engines polyphony and buffer."));
-            let show_stats_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            tips.push((Rect::new(column_x, sy(y), column_width, 30.0), "Show the stats panel in the top-right corner: notes per second, note count, BPM, and for prerender engines polyphony and buffer."));
+            let show_stats_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(show_stats_rect.y, show_stats_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -1140,10 +1115,9 @@ pub fn draw_settings_overlay(
             // Display section label
             let y = layout.next(18.0);
             if is_visible(sy(y), 18.0) {
-                d_scissor.draw_text_ex(
-                    &font,
+                d_scissor.text(
                     "Display:",
-                    Vector2::new(column_x, sy(y)),
+                    Vec2::new(column_x, sy(y)),
                     18.0,
                     spacing,
                     text_color,
@@ -1152,8 +1126,8 @@ pub fn draw_settings_overlay(
 
             // VSync toggle
             let y = layout.next(30.0);
-            tips.push((Rectangle::new(column_x, sy(y), column_width, 30.0), "Wait for the monitor's refresh before showing each frame. On: smooth and capped at the refresh rate. Off: frames as fast as the PC can draw them, using more CPU and GPU, with possible tearing."));
-            let vsync_rect = Rectangle::new(column_x, sy(y), column_width.min(240.0), 30.0);
+            tips.push((Rect::new(column_x, sy(y), column_width, 30.0), "Wait for the monitor's refresh before showing each frame. On: smooth and capped at the refresh rate. Off: frames as fast as the PC can draw them, using more CPU and GPU, with possible tearing."));
+            let vsync_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(vsync_rect.y, vsync_rect.height) {
                 if draw_toggle(
                     &mut d_scissor,
@@ -1206,7 +1180,7 @@ pub fn draw_settings_overlay(
         let max_scroll = f32::max(content_height - viewport_height, 0.0);
         *scroll_y = (*scroll_y).clamp(0.0, max_scroll);
 
-        let track_rect = Rectangle::new(panel_rect.width - 14.0, content_top, 8.0, viewport_height);
+        let track_rect = Rect::new(panel_rect.width - 14.0, content_top, 8.0, viewport_height);
         draw_scrollbar(
             &mut d2d,
             track_rect,
@@ -1225,7 +1199,7 @@ pub fn draw_settings_overlay(
         if !wheel_consumed
             && mouse_wheel != 0.0
             && !warning_open
-            && scroll_area_rect.check_collision_point_rec(mouse_world_pos)
+            && scroll_area_rect.contains(mouse_world_pos)
         {
             let scroll_speed = 30.0;
             *scroll_y = (*scroll_y - mouse_wheel * scroll_speed).clamp(0.0, max_scroll);
@@ -1236,14 +1210,14 @@ pub fn draw_settings_overlay(
         let hovered_tip = (!popup_open
             && !is_mouse_down
             && !*scrollbar_dragging
-            && scroll_area_rect.check_collision_point_rec(mouse_world_pos))
+            && scroll_area_rect.contains(mouse_world_pos))
         .then(|| {
             tips.iter()
-                .find(|(rect, _)| rect.check_collision_point_rec(mouse_world_pos))
+                .find(|(rect, _)| rect.contains(mouse_world_pos))
                 .map(|&(_, tip)| tip)
         })
         .flatten();
-        let now = d2d.get_time();
+        let now = input.time();
         if let Some(tip) = settings_tooltip_ready(hovered_tip, now) {
             // Drawn at the end of the frame (`draw_pending_tooltip`), above
             // every other layer.
@@ -1251,7 +1225,7 @@ pub fn draw_settings_overlay(
         }
 
         // Close button (fixed coordinates, outside scroll area)
-        let btn_rect = Rectangle::new(panel_width - 100.0, panel_height - 40.0, 80.0, 30.0);
+        let btn_rect = Rect::new(panel_width - 100.0, panel_height - 40.0, 80.0, 30.0);
         if draw_button(
             &mut d2d,
             btn_rect,
@@ -1264,7 +1238,7 @@ pub fn draw_settings_overlay(
         ) {
             close_clicked = true;
         } else if let Some(pos) = click_pos {
-            if !panel_rect.check_collision_point_rec(pos) {
+            if !panel_rect.contains(pos) {
                 close_clicked = true;
             }
         }
@@ -1278,34 +1252,28 @@ pub fn draw_settings_overlay(
             let ready = remaining == 0.0 || numeric_shift;
 
             // Dim the whole panel, then put the window above the dim layer.
-            d2d.draw_rectangle_rec(panel_rect, Color::new(0, 0, 0, (190.0 * eased_t) as u8));
+            d2d.fill_rect(panel_rect, Color::new(0, 0, 0, (190.0 * eased_t) as u8));
 
             let window_width = (panel_width - 60.0).clamp(340.0, 560.0);
             let window_height = 235.0;
-            let window = Rectangle::new(
+            let window = Rect::new(
                 (panel_width - window_width) / 2.0,
                 (panel_height - window_height) / 2.0,
                 window_width,
                 window_height,
             );
-            d2d.draw_rectangle_rec(window, Color::new(60, 6, 6, (255.0 * eased_t) as u8));
+            d2d.fill_rect(window, Color::new(60, 6, 6, (255.0 * eased_t) as u8));
             // Flashy: the border pulses red the whole time.
             let pulse = (0.55 + 0.45 * (frame_time * 5.0).sin().abs()) as f32;
             let border_alpha = (pulse * eased_t * 255.0) as u8;
-            d2d.draw_rectangle_lines_ex(window, 3.0, Color::new(255, 45, 45, border_alpha));
+            d2d.stroke_rect(window, 3.0, Color::new(255, 45, 45, border_alpha));
 
-            // Centered text via the default font, as the tooltip helper does.
-            let measured = |text: &str, size: i32| -> i32 {
-                let c = std::ffi::CString::new(text).unwrap_or_default();
-                // Safety: a valid NUL-terminated string; the default font is loaded.
-                unsafe { raylib::ffi::MeasureText(c.as_ptr(), size) }
-            };
             let centered_x = |text: &str, size: i32| -> i32 {
-                (window.x + (window.width - measured(text, size) as f32) / 2.0) as i32
+                (window.x + (window.width - label_width(text, size) as f32) / 2.0) as i32
             };
 
             let title = "WARNING";
-            d2d.draw_text(
+            d2d.label(
                 title,
                 centered_x(title, 28),
                 (window.y + 17.0) as i32,
@@ -1316,7 +1284,7 @@ pub fn draw_settings_overlay(
             const BODY: &str = "Enabling S16 Clipping skips the output limiter. Samples past full scale wrap around to the opposite end, like 16-bit overflow, so dense parts turn into harsh fuzz. It can get seriously loud: turn the volume down first.";
             let mut line_y = window.y + 49.0;
             for line in wrap_text(BODY, 14, (window.width - 40.0) as i32) {
-                d2d.draw_text(
+                d2d.label(
                     line.as_str(),
                     (window.x + 20.0) as i32,
                     line_y as i32,
@@ -1331,7 +1299,7 @@ pub fn draw_settings_overlay(
             } else {
                 format!("You can enable it in {}s", remaining.ceil() as u64)
             };
-            d2d.draw_text(
+            d2d.label(
                 status.as_str(),
                 centered_x(status.as_str(), 16),
                 (line_y + 6.0) as i32,
@@ -1339,7 +1307,7 @@ pub fn draw_settings_overlay(
                 Color::new(255, 230, 180, (255.0 * eased_t) as u8),
             );
             let hint = "Shift+Click skips the wait.";
-            d2d.draw_text(
+            d2d.label(
                 hint,
                 centered_x(hint, 13),
                 (line_y + 28.0) as i32,
@@ -1348,23 +1316,23 @@ pub fn draw_settings_overlay(
             );
 
             let buttons_y = window.y + window.height - 47.0;
-            let enable_rect = Rectangle::new(window.x + 20.0, buttons_y, 148.0, 32.0);
+            let enable_rect = Rect::new(window.x + 20.0, buttons_y, 148.0, 32.0);
             let cancel_rect =
-                Rectangle::new(window.x + window.width - 168.0, buttons_y, 148.0, 32.0);
+                Rect::new(window.x + window.width - 168.0, buttons_y, 148.0, 32.0);
             if ready {
                 // Unlocked: hot red, pulsing like the border.
-                let is_hovered = enable_rect.check_collision_point_rec(mouse_world_pos);
+                let is_hovered = enable_rect.contains(mouse_world_pos);
                 let bg = if is_hovered { 235 } else { 170 };
-                d2d.draw_rectangle_rec(
+                d2d.fill_rect(
                     enable_rect,
                     Color::new(bg, 22, 22, (255.0 * eased_t) as u8),
                 );
-                d2d.draw_rectangle_lines_ex(
+                d2d.stroke_rect(
                     enable_rect,
                     2.0,
                     Color::new(255, 80, 60, border_alpha),
                 );
-                d2d.draw_text(
+                d2d.label(
                     "Enable",
                     enable_rect.x as i32 + 10,
                     enable_rect.y as i32 + 8,
@@ -1396,9 +1364,9 @@ pub fn draw_settings_overlay(
             );
 
             if let Some(click) = warning_click {
-                if cancel_rect.check_collision_point_rec(click) {
+                if cancel_rect.contains(click) {
                     *s16_warning_opened_at = None;
-                } else if ready && enable_rect.check_collision_point_rec(click) {
+                } else if ready && enable_rect.contains(click) {
                     *s16_warning_opened_at = None;
                     *s16_clipping = true;
                 }

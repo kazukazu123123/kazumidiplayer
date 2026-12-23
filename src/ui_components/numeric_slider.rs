@@ -1,4 +1,4 @@
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect, Vec2, label_width};
 
 #[derive(Default)]
 pub struct NumericSliderState {
@@ -12,8 +12,8 @@ pub struct NumericSliderState {
 }
 
 pub struct NumericSliderInput {
-    pub click_pos: Option<Vector2>,
-    pub mouse_pos: Vector2,
+    pub click_pos: Option<Vec2>,
+    pub mouse_pos: Vec2,
     pub mouse_down: bool,
     pub wheel: f32,
     pub shift: bool,
@@ -31,17 +31,11 @@ pub struct NumericSliderInput {
 
 const FIELD_PAD: f32 = 6.0;
 
-fn measure(text: &str, size: i32) -> i32 {
-    let c_text = std::ffi::CString::new(text).unwrap_or_default();
-    // Safety: a valid NUL-terminated string; the default font is loaded.
-    unsafe { raylib::ffi::MeasureText(c_text.as_ptr(), size) }
-}
-
 /// Caret position closest to `x` pixels into `text`.
 fn cursor_at(text: &str, x: f32, size: i32) -> usize {
     let mut best = (0, x.abs());
     for i in 1..=text.len() {
-        let d = (measure(&text[..i], size) as f32 - x).abs();
+        let d = (label_width(&text[..i], size) as f32 - x).abs();
         if d < best.1 {
             best = (i, d);
         }
@@ -59,12 +53,12 @@ impl Field {
     /// Handle a click; `true` if it landed in `rect`.
     fn click(
         state: &mut NumericSliderState,
-        rect: Rectangle,
-        click: Vector2,
+        rect: Rect,
+        click: Vec2,
         size: i32,
         current: impl FnOnce() -> String,
     ) -> bool {
-        if !rect.check_collision_point_rec(click) {
+        if !rect.contains(click) {
             state.editing = false;
             state.select_all = false;
             return false;
@@ -156,8 +150,8 @@ impl Field {
 
     /// Draw the box with `idle` shown while not editing.
     fn draw(
-        d: &mut impl RaylibDraw,
-        rect: Rectangle,
+        d: &mut Canvas,
+        rect: Rect,
         state: &NumericSliderState,
         idle: &str,
         size: i32,
@@ -166,8 +160,8 @@ impl Field {
         border: Color,
         accent: Color,
     ) {
-        d.draw_rectangle_rec(rect, Color::new(30, 30, 30, (255.0 * alpha) as u8));
-        d.draw_rectangle_lines_ex(rect, 1.0, if state.editing { accent } else { border });
+        d.fill_rect(rect, Color::new(30, 30, 30, (255.0 * alpha) as u8));
+        d.stroke_rect(rect, 1.0, if state.editing { accent } else { border });
         let text = if state.editing {
             state.edit_text.as_str()
         } else {
@@ -176,18 +170,18 @@ impl Field {
         let x = (rect.x + FIELD_PAD) as i32;
         let y = (rect.y + (rect.height - size as f32) / 2.0) as i32;
         if state.editing && state.select_all && !text.is_empty() {
-            d.draw_rectangle(
+            d.fill_px(
                 x - 2,
                 y - 1,
-                measure(text, size) + 4,
+                label_width(text, size) + 4,
                 size + 2,
                 Color::new(0, 90, 170, (255.0 * alpha) as u8),
             );
         }
-        d.draw_text(text, x, y, size, text_color);
+        d.label(text, x, y, size, text_color);
         if state.editing && !state.select_all {
-            let cx = x + measure(&text[..state.cursor.min(text.len())], size) + 1;
-            d.draw_rectangle(cx, y - 1, 1, size + 2, text_color);
+            let cx = x + label_width(&text[..state.cursor.min(text.len())], size) + 1;
+            d.fill_px(cx, y - 1, 1, size + 2, text_color);
         }
     }
 }
@@ -201,16 +195,16 @@ fn step_value(value: &mut u32, up: bool, amount: u32, min: u32, max: u32) {
 }
 
 fn draw_step_buttons(
-    d: &mut impl RaylibDraw,
-    buttons: [(Rectangle, &str); 2],
+    d: &mut Canvas,
+    buttons: [(Rect, &str); 2],
     input: &NumericSliderInput,
     alpha: f32,
     text_color: Color,
     border: Color,
 ) {
     for (button, text) in buttons {
-        let hover = button.check_collision_point_rec(input.mouse_pos);
-        d.draw_rectangle_rec(
+        let hover = button.contains(input.mouse_pos);
+        d.fill_rect(
             button,
             if hover {
                 Color::new(70, 70, 74, (255.0 * alpha) as u8)
@@ -218,17 +212,17 @@ fn draw_step_buttons(
                 Color::new(55, 55, 58, (255.0 * alpha) as u8)
             },
         );
-        d.draw_rectangle_lines_ex(button, 1.0, border);
-        let tx = button.x + (button.width - measure(text, 18) as f32) / 2.0;
-        d.draw_text(text, tx as i32, button.y as i32 + 4, 18, text_color);
+        d.stroke_rect(button, 1.0, border);
+        let tx = button.x + (button.width - label_width(text, 18) as f32) / 2.0;
+        d.label(text, tx as i32, button.y as i32 + 4, 18, text_color);
     }
 }
 
 /// Draws a coarse slider with exact stepping and direct numeric entry.
 /// Returns true when the mouse wheel was consumed by this control.
 pub fn draw_u32_numeric_slider(
-    d: &mut impl RaylibDraw,
-    rect: Rectangle,
+    d: &mut Canvas,
+    rect: Rect,
     label: &str,
     value: &mut u32,
     min: u32,
@@ -252,15 +246,15 @@ pub fn draw_u32_numeric_slider(
     } else {
         Color::new(95, 95, 95, (255.0 * alpha * opacity) as u8)
     };
-    let slider = Rectangle::new(rect.x, rect.y + 28.0, 140.0, 20.0);
+    let slider = Rect::new(rect.x, rect.y + 28.0, 140.0, 20.0);
     let value_box_width = if enabled { 68.0 } else { 170.0 };
     let buttons_x = if enabled { 222.0 } else { 265.0 };
-    let value_box = Rectangle::new(rect.x + 148.0, rect.y + 20.0, value_box_width, 28.0);
-    let minus = Rectangle::new(rect.x + buttons_x, rect.y + 20.0, 24.0, 28.0);
-    let plus = Rectangle::new(rect.x + buttons_x + 29.0, rect.y + 20.0, 24.0, 28.0);
+    let value_box = Rect::new(rect.x + 148.0, rect.y + 20.0, value_box_width, 28.0);
+    let minus = Rect::new(rect.x + buttons_x, rect.y + 20.0, 24.0, 28.0);
+    let plus = Rect::new(rect.x + buttons_x + 29.0, rect.y + 20.0, 24.0, 28.0);
 
-    d.draw_text(label, rect.x as i32, rect.y as i32, 16, text_color);
-    d.draw_rectangle(
+    d.label(label, rect.x as i32, rect.y as i32, 16, text_color);
+    d.fill_px(
         slider.x as i32,
         (slider.y + 8.0) as i32,
         slider.width as i32,
@@ -270,8 +264,8 @@ pub fn draw_u32_numeric_slider(
     let span = max.saturating_sub(min).max(1) as f32;
     let t = (*value - min) as f32 / span;
     let thumb_x = slider.x + t * slider.width;
-    d.draw_rectangle_rec(
-        Rectangle::new(thumb_x - 6.0, slider.y + 2.0, 12.0, 16.0),
+    d.fill_rect(
+        Rect::new(thumb_x - 6.0, slider.y + 2.0, 12.0, 16.0),
         accent,
     );
 
@@ -299,13 +293,13 @@ pub fn draw_u32_numeric_slider(
     );
 
     if let Some(click) = input.click_pos {
-        if slider.check_collision_point_rec(click) {
+        if slider.contains(click) {
             state.dragging = true;
             state.editing = false;
         } else if !Field::click(state, value_box, click, 16, || value.to_string()) {
-            if minus.check_collision_point_rec(click) {
+            if minus.contains(click) {
                 step_value(value, false, 1, min, max);
-            } else if plus.check_collision_point_rec(click) {
+            } else if plus.contains(click) {
                 step_value(value, true, 1, min, max);
             }
         }
@@ -321,7 +315,7 @@ pub fn draw_u32_numeric_slider(
         }
     }
 
-    let value_box_hovered = value_box.check_collision_point_rec(input.mouse_pos);
+    let value_box_hovered = value_box.contains(input.mouse_pos);
     if value_box_hovered && input.wheel != 0.0 {
         let step = if input.control {
             100
@@ -382,8 +376,8 @@ pub fn parse_duration_secs(text: &str) -> Option<u32> {
 /// field takes typed `m:ss` or seconds; the buttons and the wheel over the
 /// field step 1 s (Shift: 10 s, Ctrl: 1 min). `note` is drawn after the label.
 pub fn draw_duration_spinner(
-    d: &mut impl RaylibDraw,
-    rect: Rectangle,
+    d: &mut Canvas,
+    rect: Rect,
     label: &str,
     note: Option<&str>,
     value: &mut u32,
@@ -405,14 +399,14 @@ pub fn draw_duration_spinner(
     let note_color = Color::new(160, 175, 195, (255.0 * alpha * opacity) as u8);
     let border = Color::new(80, 80, 80, (255.0 * alpha * opacity) as u8);
     let accent = Color::new(0, 120, 215, (255.0 * alpha) as u8);
-    let minus = Rectangle::new(rect.x, rect.y + 20.0, 28.0, 28.0);
-    let value_box = Rectangle::new(rect.x + 33.0, rect.y + 20.0, 90.0, 28.0);
-    let plus = Rectangle::new(rect.x + 128.0, rect.y + 20.0, 28.0, 28.0);
+    let minus = Rect::new(rect.x, rect.y + 20.0, 28.0, 28.0);
+    let value_box = Rect::new(rect.x + 33.0, rect.y + 20.0, 90.0, 28.0);
+    let plus = Rect::new(rect.x + 128.0, rect.y + 20.0, 28.0, 28.0);
 
-    d.draw_text(label, rect.x as i32, rect.y as i32, 16, text_color);
+    d.label(label, rect.x as i32, rect.y as i32, 16, text_color);
     if let Some(note) = note {
-        let w = measure(label, 16);
-        d.draw_text(
+        let w = label_width(label, 16);
+        d.label(
             note,
             rect.x as i32 + w + 10,
             rect.y as i32 + 2,
@@ -422,7 +416,7 @@ pub fn draw_duration_spinner(
     }
 
     if !enabled {
-        let disabled_box = Rectangle::new(rect.x, value_box.y, 155.0, value_box.height);
+        let disabled_box = Rect::new(rect.x, value_box.y, 155.0, value_box.height);
         Field::draw(
             d,
             disabled_box,
@@ -455,14 +449,14 @@ pub fn draw_duration_spinner(
     if let Some(click) = input.click_pos
         && !Field::click(state, value_box, click, 16, || format_duration_secs(*value))
     {
-        if minus.check_collision_point_rec(click) {
+        if minus.contains(click) {
             step_value(value, false, step, min, max);
-        } else if plus.check_collision_point_rec(click) {
+        } else if plus.contains(click) {
             step_value(value, true, step, min, max);
         }
     }
 
-    let hovered = value_box.check_collision_point_rec(input.mouse_pos);
+    let hovered = value_box.contains(input.mouse_pos);
     if hovered && input.wheel != 0.0 {
         let amount = (input.wheel.abs().round() as u32)
             .max(1)
@@ -496,7 +490,7 @@ mod tests {
     fn keys(typed: &str) -> NumericSliderInput {
         NumericSliderInput {
             click_pos: None,
-            mouse_pos: Vector2::zero(),
+            mouse_pos: Vec2::ZERO,
             mouse_down: false,
             wheel: 0.0,
             shift: false,

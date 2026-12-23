@@ -3,10 +3,10 @@ use crate::ui_components::button::draw_button;
 use crate::utils::{format_time};
 use crate::window_manager::InputEvent;
 use std::sync::mpsc::Sender;
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect, Vec2};
 
 pub fn draw_progress_bar(
-    d: &mut impl RaylibDraw,
+    d: &mut Canvas,
     playback_position_ns: u64,
     weighted_position_ns: u64,
     total_weighted_ns: u64,
@@ -18,11 +18,11 @@ pub fn draw_progress_bar(
     let measure_text = crate::utils::format_measures(weighted_position_ns, total_weighted_ns);
     let combined_text = format!("{}  [{}]", time_text, measure_text);
 
-    d.draw_text(&combined_text, bar_x as i32, bar_y as i32, 20, Color::WHITE);
+    d.label(&combined_text, bar_x as i32, bar_y as i32, 20, Color::WHITE);
 }
 
 pub fn draw_seek_bar(
-    d: &mut impl RaylibDraw,
+    d: &mut Canvas,
     x: f32,
     y: f32,
     w: f32,
@@ -43,8 +43,8 @@ pub fn draw_seek_bar(
     } else {
         Color::GRAY
     };
-    let rect = Rectangle::new(x, y, w, h);
-    d.draw_rectangle(x as i32, y as i32, w as i32, h as i32, seek_bar_bg_color);
+    let rect = Rect::new(x, y, w, h);
+    d.fill_px(x as i32, y as i32, w as i32, h as i32, seek_bar_bg_color);
 
     if is_midi_loaded && !is_loading {
         // Note-generation span, under the playback fill.
@@ -65,7 +65,7 @@ pub fn draw_seek_bar(
         // the playhead shows.
         if let Some(end_ns) = rendered_end_ns {
             let end = ((end_ns.min(duration_ns) as f64 / duration_ns as f64) * w as f64) as i32;
-            d.draw_rectangle(
+            d.fill_px(
                 x as i32,
                 y as i32,
                 end,
@@ -81,11 +81,11 @@ pub fn draw_seek_bar(
         // bar moves in visible jumps.
         let fill =
             ((current_position_ns.min(duration_ns) as f64 / duration_ns as f64) * w as f64) as i32;
-        d.draw_rectangle(x as i32, y as i32, fill, h as i32, Color::GREEN);
+        d.fill_px(x as i32, y as i32, fill, h as i32, Color::GREEN);
 
         // Check for seek initiation
         if let Some(InputEvent::MouseDown(p)) = input_event {
-            if rect.check_collision_point_rec(Vector2::new(p.x as f32, p.y as f32)) {
+            if rect.contains(Vec2::new(p.x as f32, p.y as f32)) {
                 return true;
             }
         }
@@ -94,7 +94,7 @@ pub fn draw_seek_bar(
 }
 
 pub fn draw_media_controls(
-    d: &mut impl RaylibDraw,
+    d: &mut Canvas,
     tx: &Sender<PlayerCommand>,
     is_loading: bool,
     is_midi_loaded: bool,
@@ -104,7 +104,7 @@ pub fn draw_media_controls(
     x_offset: f32,
     y_offset: f32,
     input_event: Option<InputEvent>,
-    mouse_pos: Option<Vector2>,
+    mouse_pos: Option<Vec2>,
     is_mouse_down: bool,
     playback_speed: &mut f32,
     speed_slider_dragging: &mut bool,
@@ -114,8 +114,8 @@ pub fn draw_media_controls(
     let button_h = 30.0;
     let spacing = 10.0;
 
-    let play_pause_rect = Rectangle::new(x_offset, y_offset, button_w, button_h);
-    let stop_rect = Rectangle::new(x_offset + button_w + spacing, y_offset, button_w, button_h);
+    let play_pause_rect = Rect::new(x_offset, y_offset, button_w, button_h);
+    let stop_rect = Rect::new(x_offset + button_w + spacing, y_offset, button_w, button_h);
 
     let is_playing = current_state == PlayerState::Playing;
     let can_play_pause = !is_loading && is_midi_loaded;
@@ -123,7 +123,7 @@ pub fn draw_media_controls(
         && (current_state == PlayerState::Playing || current_state == PlayerState::Paused);
 
     let click_pos = if let Some(InputEvent::MouseDown(p)) = input_event {
-        Some(Vector2::new(p.x as f32, p.y as f32))
+        Some(Vec2::new(p.x as f32, p.y as f32))
     } else {
         None
     };
@@ -167,14 +167,14 @@ pub fn draw_media_controls(
     let track_y = y_offset + 18.0;
     let text_color = Color::new(230, 230, 230, 255);
 
-    d.draw_text(
+    d.label(
         format!("{:.2}x", *playback_speed).as_str(),
         slider_x as i32,
         y_offset as i32,
         14,
         text_color,
     );
-    d.draw_rectangle(
+    d.fill_px(
         slider_x as i32,
         track_y as i32,
         slider_w as i32,
@@ -183,12 +183,12 @@ pub fn draw_media_controls(
     );
     let t = ((*playback_speed - SPEED_MIN) / (SPEED_MAX - SPEED_MIN)).clamp(0.0, 1.0);
     let thumb_x = slider_x + t * slider_w;
-    let thumb_rect = Rectangle::new(thumb_x - 5.0, track_y - 6.0, 10.0, 16.0);
-    d.draw_rectangle_rec(thumb_rect, Color::new(0, 120, 215, 255));
+    let thumb_rect = Rect::new(thumb_x - 5.0, track_y - 6.0, 10.0, 16.0);
+    d.fill_rect(thumb_rect, Color::new(0, 120, 215, 255));
 
-    let hit_rect = Rectangle::new(slider_x, track_y - 6.0, slider_w, 16.0);
+    let hit_rect = Rect::new(slider_x, track_y - 6.0, slider_w, 16.0);
     if let Some(cp) = click_pos {
-        if thumb_rect.check_collision_point_rec(cp) || hit_rect.check_collision_point_rec(cp) {
+        if thumb_rect.contains(cp) || hit_rect.contains(cp) {
             *speed_slider_dragging = true;
         }
     }

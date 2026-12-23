@@ -1,16 +1,16 @@
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect, Vec2};
 
 pub fn draw_button(
-    d: &mut impl RaylibDraw,
-    rect: Rectangle,
+    d: &mut Canvas,
+    rect: Rect,
     text: &str,
     font_size: i32,
     enabled: bool,
     alpha: f32,
-    click_pos: Option<Vector2>,
-    mouse_pos: Option<Vector2>,
+    click_pos: Option<Vec2>,
+    mouse_pos: Option<Vec2>,
 ) -> bool {
-    let is_hovered = enabled && mouse_pos.map_or(false, |pos| rect.check_collision_point_rec(pos));
+    let is_hovered = enabled && mouse_pos.map_or(false, |pos| rect.contains(pos));
 
     let color = if enabled {
         Color::WHITE
@@ -36,17 +36,17 @@ pub fn draw_button(
     );
     let color_with_alpha = Color::new(color.r, color.g, color.b, (color.a as f32 * alpha) as u8);
 
-    d.draw_rectangle(
+    d.fill_px(
         rect.x as i32,
         rect.y as i32,
         rect.width as i32,
         rect.height as i32,
         bg_with_alpha,
     );
-    d.draw_rectangle_lines_ex(rect, 1.0, color_with_alpha);
+    d.stroke_rect(rect, 1.0, color_with_alpha);
 
-    // Using a fixed offset for simplicity as RaylibDraw doesn't have measure_text generically
-    d.draw_text(
+    // A fixed offset keeps the label in place when the text changes.
+    d.label(
         text,
         rect.x as i32 + 10,
         rect.y as i32 + 8,
@@ -56,7 +56,7 @@ pub fn draw_button(
 
     if enabled {
         if let Some(pos) = click_pos {
-            if rect.check_collision_point_rec(pos) {
+            if rect.contains(pos) {
                 return true;
             }
         }

@@ -14,7 +14,6 @@ use crate::player::PlayerHandle;
 /// frame, before its widgets edited them.
 pub struct PrevSettings {
     pitch_bend_override_enabled: bool,
-    vsync_enabled: bool,
     pitch_bend_multiplier: u8,
     unlimited_output_enabled: bool,
     s16_clipping_enabled: bool,
@@ -32,7 +31,6 @@ impl PrevSettings {
         let settings = &app_state.settings;
         Self {
             pitch_bend_override_enabled: settings.pitch_bend_override_enabled,
-            vsync_enabled: settings.vsync_enabled,
             pitch_bend_multiplier: settings.pitch_bend_multiplier,
             unlimited_output_enabled: settings.unlimited_output_enabled,
             s16_clipping_enabled: settings.s16_clipping_enabled,
@@ -48,7 +46,7 @@ impl PrevSettings {
 }
 
 /// Diff the (possibly just-edited) settings against the snapshot and
-/// forward every change to the player and the window. An engine
+/// forward every change to the player. An engine
 /// switch starts loading the new output into `pending_audio_engine`;
 /// the current output keeps playing until it is ready.
 pub fn apply_settings_changes(
@@ -57,18 +55,6 @@ pub fn apply_settings_changes(
     engine: &PlayerHandle,
     pending_audio_engine: &mut Option<(EngineSelection, Receiver<Result<OutputStream, String>>)>,
 ) {
-    if app_state.settings.vsync_enabled != prev.vsync_enabled {
-        // raylib switches GLFW's swap interval at runtime
-        // through the window state flag.
-        const FLAG_VSYNC_HINT: u32 = 0x0000_0040;
-        unsafe {
-            if app_state.settings.vsync_enabled {
-                raylib::ffi::SetWindowState(FLAG_VSYNC_HINT);
-            } else {
-                raylib::ffi::ClearWindowState(FLAG_VSYNC_HINT);
-            }
-        }
-    }
     if app_state.settings.pitch_bend_override_enabled != prev.pitch_bend_override_enabled {
         engine.set_pitch_bend_override(app_state.settings.pitch_bend_override_enabled);
     }

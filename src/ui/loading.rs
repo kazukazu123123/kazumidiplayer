@@ -1,14 +1,14 @@
 use crate::utils::{cubic_bezier, format_bytes, format_count, format_count_short};
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect, Vec2, View};
 
 /// The loading panel's size in its own (unscaled) coordinate space. The panel is drawn
-/// under a caller-supplied camera so the same body can sit centered while parsing and
+/// under a caller-supplied view so the same body can sit centered while parsing and
 /// then fly to the corner as a toast.
 pub const LOADING_PANEL_W: f32 = 400.0;
 pub const LOADING_PANEL_H: f32 = 172.0;
 
 pub fn draw_loading_overlay(
-    d: &mut RaylibDrawHandle,
+    d: &mut Canvas,
     screen_width: i32,
     screen_height: i32,
     t: f32,
@@ -19,16 +19,12 @@ pub fn draw_loading_overlay(
     let eased_t = 1.0 - (1.0 - t).powi(2);
     let scale = 0.95 + 0.05 * eased_t;
 
-    let camera = Camera2D {
-        target: Vector2::new(LOADING_PANEL_W / 2.0, LOADING_PANEL_H / 2.0),
-        offset: Vector2::new(screen_width as f32 / 2.0, screen_height as f32 / 2.0),
-        rotation: 0.0,
-        zoom: scale,
-    };
+    let screen_center = Vec2::new(screen_width as f32 / 2.0, screen_height as f32 / 2.0);
+    let view = View::centered(LOADING_PANEL_W, LOADING_PANEL_H, screen_center, scale);
 
     draw_loading_panel(
         d,
-        camera,
+        view,
         eased_t,
         "Opening MIDI File...",
         current_progress,
@@ -37,13 +33,12 @@ pub fn draw_loading_overlay(
     );
 }
 
-/// Draws the parse panel body. `alpha_factor` (0..1) scales every color's alpha, and
 /// The terminal panel shown when the player thread has died. It offers no action
 /// because there is none: the thread is gone, and every command the UI could send
 /// would be dropped on the floor. It exists so the app says what happened instead of
 /// going quiet and ignoring clicks.
 pub fn draw_player_crashed_overlay(
-    d: &mut RaylibDrawHandle,
+    d: &mut Canvas,
     screen_width: i32,
     screen_height: i32,
     fade_t: f32,
@@ -54,28 +49,28 @@ pub fn draw_player_crashed_overlay(
     let h = 150.0;
     let x = (screen_width as f32 - w) / 2.0;
     let y = (screen_height as f32 - h) / 2.0;
-    let panel = Rectangle::new(x, y, w, h);
+    let panel = Rect::new(x, y, w, h);
 
-    d.draw_rectangle_rec(panel, Color::new(40, 20, 22, a(245.0)));
-    d.draw_rectangle_lines_ex(panel, 1.0, Color::new(220, 70, 70, a(255.0)));
+    d.fill_rect(panel, Color::new(40, 20, 22, a(245.0)));
+    d.stroke_rect(panel, 1.0, Color::new(220, 70, 70, a(255.0)));
 
     let title = Color::new(255, 110, 110, a(255.0));
     let body = Color::new(225, 215, 215, a(255.0));
-    d.draw_text(
+    d.label(
         "Player thread crashed",
         x as i32 + 20,
         y as i32 + 22,
         24,
         title,
     );
-    d.draw_text(
+    d.label(
         "Playback, seeking and loading no longer work.",
         x as i32 + 20,
         y as i32 + 62,
         18,
         body,
     );
-    d.draw_text(
+    d.label(
         "Restart the app. The panic is printed on the console.",
         x as i32 + 20,
         y as i32 + 88,
@@ -88,7 +83,7 @@ pub fn draw_player_crashed_overlay(
 /// OmniMIDI / KDMAPI not found). Fades out after 5 seconds. Unlike the
 /// PlayerCrashed overlay the UI stays fully interactive.
 pub fn draw_audio_banner(
-    d: &mut RaylibDrawHandle,
+    d: &mut Canvas,
     screen_width: i32,
     _screen_height: i32,
     timer: f32,
@@ -117,14 +112,15 @@ pub fn draw_audio_banner(
             Color::new(180, 215, 255, alpha),
         )
     };
-    d.draw_rectangle(0, 0, screen_width, 28, bg);
-    d.draw_text(message, 16, 6, 16, fg);
+    d.fill_px(0, 0, screen_width, 28, bg);
+    d.label(message, 16, 6, 16, fg);
 }
 
-/// `camera` decides where and at what scale it lands.
+/// Draws the parse panel body. `alpha_factor` (0..1) scales every color's alpha, and
+/// `view` decides where and at what scale it lands.
 pub fn draw_loading_panel(
-    d: &mut RaylibDrawHandle,
-    camera: Camera2D,
+    d: &mut Canvas,
+    view: View,
     alpha_factor: f32,
     title: &str,
     current_progress: &Option<crate::midi_parser_worker::ParseProgress>,
@@ -133,24 +129,22 @@ pub fn draw_loading_panel(
 ) {
     let eased_t = alpha_factor.clamp(0.0, 1.0);
 
-    let panel_rect = Rectangle::new(0.0, 0.0, LOADING_PANEL_W, LOADING_PANEL_H);
+    let panel_rect = Rect::new(0.0, 0.0, LOADING_PANEL_W, LOADING_PANEL_H);
     let border_color = Color::new(0, 135, 200, (255.0 * eased_t) as u8);
     let text_color = Color::new(240, 240, 240, (255.0 * eased_t) as u8);
 
     {
-        let mut d2d = d.begin_mode2D(camera);
+        let mut d2d = d.view(view);
 
         let bg_color = Color::new(45, 45, 48, (255.0 * eased_t) as u8);
-        d2d.draw_rectangle_rec(panel_rect, bg_color);
-        d2d.draw_rectangle_lines_ex(panel_rect, 1.0, border_color);
+        d2d.fill_rect(panel_rect, bg_color);
+        d2d.stroke_rect(panel_rect, 1.0, border_color);
 
-        let font = d2d.get_font_default();
         let spacing = 1.0;
 
-        d2d.draw_text_ex(
-            &font,
+        d2d.text(
             title,
-            Vector2::new(20.0, 20.0),
+            Vec2::new(20.0, 20.0),
             20.0,
             spacing,
             text_color,
@@ -230,21 +224,12 @@ pub fn draw_loading_panel(
                 // A multi-million-event count is wider than its column, so clip each cell to
                 // its own cell box: a long value is cut off rather than running into the
                 // neighbouring column or past the panel edge.
-                let clip_tl = d2d.get_world_to_screen2D(Vector2::new(x, y), camera);
-                let clip_br =
-                    d2d.get_world_to_screen2D(Vector2::new(x + col_w - 8.0, y + row_h), camera);
-                let mut d_clip = d2d.begin_scissor_mode(
-                    clip_tl.x as i32,
-                    clip_tl.y as i32,
-                    (clip_br.x - clip_tl.x) as i32,
-                    (clip_br.y - clip_tl.y) as i32,
-                );
+                let mut d_clip = d2d.clip(Rect::new(x, y, col_w - 8.0, row_h));
 
-                d_clip.draw_text_ex(&font, label, Vector2::new(x, y), 12.0, spacing, label_color);
-                d_clip.draw_text_ex(
-                    &font,
+                d_clip.text( label, Vec2::new(x, y), 12.0, spacing, label_color);
+                d_clip.text(
                     value,
-                    Vector2::new(x, y + 14.0),
+                    Vec2::new(x, y + 14.0),
                     16.0,
                     spacing,
                     value_color,
@@ -258,7 +243,7 @@ pub fn draw_loading_panel(
 /// screen down to the bottom-right corner, sits there, then fades. `fly_t` is 0 at the
 /// center and 1 at the corner; `alpha` fades the whole panel at the end.
 pub fn draw_parse_toast(
-    d: &mut RaylibDrawHandle,
+    d: &mut Canvas,
     screen_width: i32,
     screen_height: i32,
     fly_t: f32,
@@ -281,26 +266,18 @@ pub fn draw_parse_toast(
 
     // Both endpoints are where the panel's *center* sits on screen, so the overshoot
     // never pushes the panel off the visible area by more than the easing allows.
-    let start = Vector2::new(screen_width as f32 / 2.0, screen_height as f32 / 2.0);
-    let end = Vector2::new(
+    let start = Vec2::new(screen_width as f32 / 2.0, screen_height as f32 / 2.0);
+    let end = Vec2::new(
         screen_width as f32 - MARGIN - half_w,
         screen_height as f32 - MARGIN - half_h,
     );
-    let offset = Vector2::new(
-        start.x + (end.x - start.x) * eased,
-        start.y + (end.y - start.y) * eased,
-    );
+    let center = start.lerp(end, eased);
 
-    let camera = Camera2D {
-        target: Vector2::new(LOADING_PANEL_W / 2.0, LOADING_PANEL_H / 2.0),
-        offset,
-        rotation: 0.0,
-        zoom: 1.0,
-    };
+    let view = View::centered(LOADING_PANEL_W, LOADING_PANEL_H, center, 1.0);
 
     let title = format!(
         "Loaded! ({})",
         crate::utils::format_parse_duration(parse_duration)
     );
-    draw_loading_panel(d, camera, alpha, &title, progress, parse_bps, parse_eps);
+    draw_loading_panel(d, view, alpha, &title, progress, parse_bps, parse_eps);
 }

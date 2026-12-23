@@ -29,7 +29,6 @@
 //!   1px side outlines. White keys first, black keys on top, as before.
 
 use kazumidiparser::{KazuMIDIParserData, MIDIPlayerData};
-use raylib::prelude::*;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
@@ -39,6 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::gfx::{Canvas, Rect, Texture};
 use crate::kazumidiparser_cursor::{
     HeldCheckpoint, HeldNote, TrackCursor, cursor_next, ns_to_tick,
     seek_track_cursor_with_held_ckpt, tick_to_ns,
@@ -241,8 +241,7 @@ pub struct PianoRoll {
     rebuild_deferred: bool,
 
     // Render resources, reused across frames.
-    texture: Option<raylib::ffi::Texture2D>,
-    tex_h: usize,
+    texture: Option<Texture>,
     pixels: Vec<u32>,
     row_tick: Vec<u32>,
     col_owner: Vec<u32>,
@@ -289,7 +288,6 @@ impl PianoRoll {
             last_tick: 0,
             rebuild_deferred: false,
             texture: None,
-            tex_h: 0,
             pixels: Vec::new(),
             row_tick: Vec::new(),
             col_owner: Vec::new(),
@@ -460,10 +458,10 @@ impl PianoRoll {
     /// furthest visible future point.
     pub fn draw(
         &mut self,
-        _d: &mut impl RaylibDraw,
+        d: &mut Canvas,
         parser: &KazuMIDIParserData,
         playback_position_ns: u64,
-        area: Rectangle,
+        area: Rect,
         is_tick_based: bool,
         note_speed: f32,
     ) -> DrawStats {
@@ -502,13 +500,13 @@ impl PianoRoll {
 
         // Column texture: x 0..128 = key colours, x 128..256 = the same
         // darkened (side outlines). Row 0 = top of the view.
-        if self.tex_h != h || self.texture.is_none() {
-            if let Some(t) = self.texture.take() {
-                unsafe { raylib::ffi::UnloadTexture(t) };
+        let texture = match &self.texture {
+            Some(texture) if texture.height() == h as u32 => texture.clone(),
+            _ => {
+                let texture = d.gfx().texture(256, h as u32);
+                self.texture.insert(texture).clone()
             }
-            self.texture = Some(column_texture_create(h));
-            self.tex_h = h;
-        }
+        };
         self.pixels.clear();
         self.pixels.resize(256 * h, 0);
 
@@ -656,36 +654,13 @@ impl PianoRoll {
         stats.fill_ms = t_fill.elapsed().as_secs_f32() * 1000.0;
 
         let t_up = Instant::now();
-        let tex = self.texture.unwrap();
-        unsafe {
-            raylib::ffi::UpdateTexture(tex, self.pixels.as_ptr() as *const std::ffi::c_void);
-        }
+        texture.upload(bytemuck::cast_slice(&self.pixels));
         let regions = get_keyboard_note_regions(area.width);
         let hf = h as f32;
-        let quad = |src_x: f32, x: f32, w: f32| unsafe {
-            raylib::ffi::DrawTexturePro(
-                tex,
-                raylib::ffi::Rectangle {
-                    x: src_x,
-                    y: 0.0,
-                    width: 1.0,
-                    height: hf,
-                },
-                raylib::ffi::Rectangle {
-                    x,
-                    y: area.y,
-                    width: w,
-                    height: hf,
-                },
-                raylib::ffi::Vector2 { x: 0.0, y: 0.0 },
-                0.0,
-                raylib::ffi::Color {
-                    r: 255,
-                    g: 255,
-                    b: 255,
-                    a: 255,
-                },
-            );
+        // Each quad reads exactly its own column.
+        let mut quad = |src_x: f32, x: f32, w: f32| {
+            let source = Rect::new(src_x, 0.0, 1.0, hf);
+            d.texture_part(&texture, source, Rect::new(x, area.y, w, hf));
         };
         // White keys first, black keys on top: black regions overlap their
         // white neighbours, as on a real keyboard.
@@ -704,7 +679,7 @@ impl PianoRoll {
         stats
     }
 
-    /// Stop the worker and free the GPU texture. Call before the window closes.
+    /// Stop the worker. Call before the window closes.
     pub fn shutdown(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         self.tx.take();
@@ -713,29 +688,6 @@ impl PianoRoll {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        if let Some(t) = self.texture.take() {
-            unsafe { raylib::ffi::UnloadTexture(t) };
-        }
-    }
-}
-
-fn column_texture_create(h: usize) -> raylib::ffi::Texture2D {
-    unsafe {
-        let img = raylib::ffi::GenImageColor(
-            256,
-            h as i32,
-            raylib::ffi::Color {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0,
-            },
-        );
-        let tex = raylib::ffi::LoadTextureFromImage(img);
-        raylib::ffi::UnloadImage(img);
-        // Point sampling: each quad must read exactly its own column.
-        raylib::ffi::SetTextureFilter(tex, 0);
-        tex
     }
 }
 

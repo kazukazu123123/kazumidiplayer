@@ -1,7 +1,7 @@
 use crate::app_state::AppState;
 use crate::player::PlayerHandle;
 use crate::utils::{format_bytes, format_count};
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect};
 
 /// The statistics panel pinned to the top-right corner of the scene
 /// (toggled in Settings): NPS, notes played against the song total,
@@ -10,7 +10,7 @@ use raylib::prelude::*;
 /// fades with its animation. `top_offset` moves it below the docked
 /// player-controls strip so the two never overlap.
 pub fn draw_stats_overlay(
-    d: &mut impl RaylibDraw,
+    d: &mut Canvas,
     app_state: &AppState,
     engine: &PlayerHandle,
     screen_width: i32,
@@ -84,18 +84,18 @@ pub fn draw_stats_overlay(
     let bg_a = (180.0 * stats_alpha) as u8;
     let border_a = (200.0 * stats_alpha) as u8;
     let text_a = (255.0 * stats_alpha) as u8;
-    d.draw_rectangle(px, py, panel_w, panel_h, Color::new(20, 20, 24, bg_a));
+    d.fill_px(px, py, panel_w, panel_h, Color::new(20, 20, 24, bg_a));
     // draw_rectangle_lines is GL-line based and rasterizes off-by-one from the
     // filled rect, leaving a 1px sliver of fill outside the border. draw_rectangle_lines_ex
     // draws the border as filled rects inside the rectangle bounds, so it lands
     // exactly on the fill's edge columns/rows.
-    d.draw_rectangle_lines_ex(
-        Rectangle::new(px as f32, py as f32, panel_w as f32, panel_h as f32),
+    d.stroke_rect(
+        Rect::new(px as f32, py as f32, panel_w as f32, panel_h as f32),
         1.0,
         Color::new(0, 135, 200, border_a),
     );
     for (i, line) in lines.iter().enumerate() {
-        d.draw_text(
+        d.label(
             line,
             px + pad,
             py + pad + i as i32 * line_h,

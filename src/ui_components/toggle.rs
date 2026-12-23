@@ -1,16 +1,16 @@
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect, Vec2};
 
 pub fn draw_toggle(
-    d: &mut impl RaylibDraw,
-    rect: Rectangle,
+    d: &mut Canvas,
+    rect: Rect,
     label: &str,
     t: f32, // Animation factor 0.0 to 1.0
     enabled: bool,
     alpha: f32,
-    click_pos: Option<Vector2>,
-    mouse_pos: Option<Vector2>,
+    click_pos: Option<Vec2>,
+    mouse_pos: Option<Vec2>,
 ) -> bool {
-    let is_hovered = enabled && mouse_pos.map_or(false, |pos| rect.check_collision_point_rec(pos));
+    let is_hovered = enabled && mouse_pos.map_or(false, |pos| rect.contains(pos));
 
     // Toggle dimensions
     let toggle_w = 40.0;
@@ -50,16 +50,16 @@ pub fn draw_toggle(
     let track_x = toggle_x + 1.0;
     let track_y = toggle_y + 1.0;
 
-    let border_rect = Rectangle::new(track_x, track_y, track_w, track_h);
+    let border_rect = Rect::new(track_x, track_y, track_w, track_h);
     // Inner rect: 2px smaller on each dimension (1px border on each side)
-    let inner_rect = Rectangle::new(track_x + 1.0, track_y + 1.0, track_w - 2.0, track_h - 2.0);
+    let inner_rect = Rect::new(track_x + 1.0, track_y + 1.0, track_w - 2.0, track_h - 2.0);
 
     let border_color = Color::new(200, 200, 200, color_alpha);
 
     // 1. Draw border as outer rounded rect
-    d.draw_rectangle_rounded(border_rect, 1.0, 30, border_color);
+    d.fill_pill(border_rect, border_color);
     // 2. Draw track fill as inner rounded rect
-    d.draw_rectangle_rounded(inner_rect, 1.0, 30, track_color);
+    d.fill_pill(inner_rect, track_color);
 
     // Draw thumb with animation
     // Centered relative to the 18px height track
@@ -68,14 +68,14 @@ pub fn draw_toggle(
     let thumb_end_x = track_x + track_w - 9.0;
     let thumb_x = thumb_start_x + (thumb_end_x - thumb_start_x) * t;
 
-    let thumb_center = Vector2::new(thumb_x, track_y + track_h / 2.0);
+    let thumb_center = Vec2::new(thumb_x, track_y + track_h / 2.0);
 
-    d.draw_circle_v(thumb_center, thumb_radius, thumb_color);
+    d.fill_circle(thumb_center, thumb_radius, thumb_color);
 
     // Draw label
     let text_color = Color::new(240, 240, 240, color_alpha);
     let label_y = (rect.y + (rect.height - 18.0) / 2.0).ceil() as i32;
-    d.draw_text(
+    d.label(
         label,
         (toggle_x + toggle_w + 10.0).round() as i32,
         label_y,
@@ -85,7 +85,7 @@ pub fn draw_toggle(
 
     if enabled {
         if let Some(pos) = click_pos {
-            if rect.check_collision_point_rec(pos) {
+            if rect.contains(pos) {
                 return true;
             }
         }

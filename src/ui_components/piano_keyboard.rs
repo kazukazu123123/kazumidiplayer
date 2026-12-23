@@ -1,7 +1,9 @@
-use raylib::prelude::*;
+use crate::gfx::{Color, Image};
 
-pub fn draw_piano_keyboard_layout_to_image(img: &mut Image, width: f32, height: f32) {
-    img.clear_background(Color::new(0, 0, 0, 0));
+/// The map of keys the keyboard shader colors in, `width` x `height` pixels.
+pub fn piano_keyboard_layout_image(width: u32, height: u32) -> Image {
+    let mut img = Image::new(width, height);
+    let (width, height) = (width as f32, height as f32);
 
     let get_color = |note: u8, is_black: bool, local_x: f32| -> Color {
         let r = note.saturating_mul(2);
@@ -37,16 +39,16 @@ pub fn draw_piano_keyboard_layout_to_image(img: &mut Image, width: f32, height: 
             for dx in 0..kw {
                 let local_x = dx as f32 / (kw - 1).max(1) as f32;
                 let color = get_color(note, false, local_x);
-                img.draw_rectangle(kx + dx, ky, 1, kh, color);
+                img.fill_rect(kx + dx, ky, 1, kh, color);
             }
 
-            img.draw_rectangle(kx, ky, kw, 1, layout_border_color);
-            img.draw_rectangle(kx, ky + kh - 1, kw, 1, layout_border_color);
+            img.fill_rect(kx, ky, kw, 1, layout_border_color);
+            img.fill_rect(kx, ky + kh - 1, kw, 1, layout_border_color);
             // Draw only the right vertical border so adjacent white keys share a
             // single 1px separator instead of creating a 2px transparent gap.
-            img.draw_rectangle(kx + kw - 1, ky, 1, kh, layout_border_color);
+            img.fill_rect(kx + kw - 1, ky, 1, kh, layout_border_color);
             if white_key_idx == 0 {
-                img.draw_rectangle(kx, ky, 1, kh, layout_border_color);
+                img.fill_rect(kx, ky, 1, kh, layout_border_color);
             }
 
             white_key_idx += 1;
@@ -87,17 +89,18 @@ pub fn draw_piano_keyboard_layout_to_image(img: &mut Image, width: f32, height: 
             for dx in 0..draw_w {
                 let local_x = dx as f32 / (draw_w - 1).max(1) as f32;
                 let color = get_color(note, true, local_x);
-                img.draw_rectangle(bx + dx, 0, 1, draw_h, color);
+                img.fill_rect(bx + dx, 0, 1, draw_h, color);
             }
 
-            img.draw_rectangle(bx, 0, draw_w, 1, layout_border_color);
-            img.draw_rectangle(bx, 0 + draw_h - 1, draw_w, 1, layout_border_color);
-            img.draw_rectangle(bx, 0, 1, draw_h, layout_border_color);
-            img.draw_rectangle(bx + draw_w - 1, 0, 1, draw_h, layout_border_color);
+            img.fill_rect(bx, 0, draw_w, 1, layout_border_color);
+            img.fill_rect(bx, 0 + draw_h - 1, draw_w, 1, layout_border_color);
+            img.fill_rect(bx, 0, 1, draw_h, layout_border_color);
+            img.fill_rect(bx + draw_w - 1, 0, 1, draw_h, layout_border_color);
         } else {
             white_key_idx += 1;
         }
     }
+    img
 }
 
 pub fn get_keyboard_note_regions(width: f32) -> [(f32, f32); 128] {

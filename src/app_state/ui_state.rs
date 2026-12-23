@@ -26,7 +26,7 @@ pub struct UiState {
     pub unlimited_output_animation: f32,
     pub s16_clipping_animation: f32,
     /// When the S16 enable warning was opened, as program time in seconds
-    /// from `get_time()`; `None` when closed.
+    /// from `Input::time`; `None` when closed.
     pub s16_warning_opened_at: Option<f64>,
     #[cfg(debug_assertions)]
     pub visqol_window_animation: f32,

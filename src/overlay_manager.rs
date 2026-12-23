@@ -1,4 +1,4 @@
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color};
 
 pub struct OverlayManager<K> {
     active_kind: Option<K>,
@@ -91,12 +91,12 @@ impl<K: PartialEq + Copy> OverlayManager<K> {
 
     pub fn draw<F>(
         &self,
-        d: &mut RaylibDrawHandle,
+        d: &mut Canvas,
         screen_width: i32,
         screen_height: i32,
         draw_content: F,
     ) where
-        F: FnOnce(&mut RaylibDrawHandle, f32, K),
+        F: FnOnce(&mut Canvas, f32, K),
     {
         if self.fade_timer <= 0.0 {
             return;
@@ -104,7 +104,7 @@ impl<K: PartialEq + Copy> OverlayManager<K> {
 
         if let Some(kind) = self.active_kind {
             let overlay_alpha = (self.fade_timer * 180.0) as u8;
-            d.draw_rectangle(
+            d.fill_px(
                 0,
                 0,
                 screen_width,

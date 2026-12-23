@@ -5,7 +5,8 @@
 //! [`draw_text_editor`]. Colors come from an optional [`SyntaxHighlighter`].
 
 use super::scrollbar::draw_scrollbar;
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect, Vec2, text_width};
+use crate::input::{Input, KeyCode};
 use std::ops::Range;
 
 const FONT_SIZE: f32 = 16.0;
@@ -71,47 +72,31 @@ pub struct TextEditorKeys {
 }
 
 impl TextEditorKeys {
-    /// Read this frame's keys. Consumes raylib's typed-character queue.
-    /// Editing and movement keys repeat while held.
-    pub fn poll(rl: &mut RaylibHandle) -> Self {
-        let mut typed = Vec::new();
-        while let Some(ch) = rl.get_char_pressed() {
-            typed.push(ch);
-        }
-        let held = |rl: &RaylibHandle, key| rl.is_key_pressed(key) || rl.is_key_pressed_repeat(key);
-        let either = |rl: &RaylibHandle, a, b| rl.is_key_down(a) || rl.is_key_down(b);
-        let ctrl = either(
-            rl,
-            KeyboardKey::KEY_LEFT_CONTROL,
-            KeyboardKey::KEY_RIGHT_CONTROL,
-        );
-        let shift = either(
-            rl,
-            KeyboardKey::KEY_LEFT_SHIFT,
-            KeyboardKey::KEY_RIGHT_SHIFT,
-        );
-        let paste = if ctrl && held(rl, KeyboardKey::KEY_V) {
-            rl.get_clipboard_text().ok()
+    /// Read this frame's keys. Editing and movement keys repeat while held.
+    pub fn poll(input: &Input, clipboard: &mut Option<arboard::Clipboard>) -> Self {
+        let ctrl = input.ctrl();
+        let paste = if ctrl && input.key_typed(KeyCode::KeyV) {
+            clipboard.as_mut().and_then(|c| c.get_text().ok())
         } else {
             None
         };
         Self {
-            typed,
-            backspace: held(rl, KeyboardKey::KEY_BACKSPACE),
-            delete: held(rl, KeyboardKey::KEY_DELETE),
-            enter: held(rl, KeyboardKey::KEY_ENTER),
-            left: held(rl, KeyboardKey::KEY_LEFT),
-            right: held(rl, KeyboardKey::KEY_RIGHT),
-            up: held(rl, KeyboardKey::KEY_UP),
-            down: held(rl, KeyboardKey::KEY_DOWN),
-            home: held(rl, KeyboardKey::KEY_HOME),
-            end: held(rl, KeyboardKey::KEY_END),
-            shift,
-            select_all: ctrl && rl.is_key_pressed(KeyboardKey::KEY_A),
-            copy: ctrl && rl.is_key_pressed(KeyboardKey::KEY_C),
-            cut: ctrl && rl.is_key_pressed(KeyboardKey::KEY_X),
+            typed: input.typed().to_vec(),
+            backspace: input.key_typed(KeyCode::Backspace),
+            delete: input.key_typed(KeyCode::Delete),
+            enter: input.key_typed(KeyCode::Enter),
+            left: input.key_typed(KeyCode::ArrowLeft),
+            right: input.key_typed(KeyCode::ArrowRight),
+            up: input.key_typed(KeyCode::ArrowUp),
+            down: input.key_typed(KeyCode::ArrowDown),
+            home: input.key_typed(KeyCode::Home),
+            end: input.key_typed(KeyCode::End),
+            shift: input.shift(),
+            select_all: ctrl && input.key_pressed(KeyCode::KeyA),
+            copy: ctrl && input.key_pressed(KeyCode::KeyC),
+            cut: ctrl && input.key_pressed(KeyCode::KeyX),
             paste,
-            escape: rl.is_key_pressed(KeyboardKey::KEY_ESCAPE),
+            escape: input.key_pressed(KeyCode::Escape),
         }
     }
 }
@@ -127,8 +112,8 @@ pub struct KeyOutcome {
 
 /// Mouse input for one frame, in the same coordinates as the editor's rect.
 pub struct TextEditorMouse {
-    pub pos: Vector2,
-    pub click: Option<Vector2>,
+    pub pos: Vec2,
+    pub click: Option<Vec2>,
     pub down: bool,
     pub wheel: f32,
     /// Shift-click extends the selection.
@@ -238,13 +223,20 @@ impl TextEditorState {
         self.reset_blink();
     }
 
-    /// Read keys from raylib, apply them and update the clipboard. Returns
-    /// true when Escape only dropped focus (see [`KeyOutcome`]).
-    pub fn update(&mut self, rl: &mut RaylibHandle, dt: f32) -> bool {
-        let keys = TextEditorKeys::poll(rl);
+    /// Apply this frame's keys and update the clipboard. Returns true when
+    /// Escape only dropped focus (see [`KeyOutcome`]).
+    pub fn update(
+        &mut self,
+        input: &Input,
+        clipboard: &mut Option<arboard::Clipboard>,
+        dt: f32,
+    ) -> bool {
+        let keys = TextEditorKeys::poll(input, clipboard);
         let outcome = self.handle_keys(&keys, dt);
-        if let Some(text) = outcome.copied {
-            let _ = rl.set_clipboard_text(&text);
+        if let Some(text) = outcome.copied
+            && let Some(clipboard) = clipboard
+        {
+            let _ = clipboard.set_text(text);
         }
         outcome.focus_dropped
     }
@@ -454,17 +446,16 @@ fn pos_in_row(row: &Row, col: usize) -> usize {
 }
 
 /// Rows for `text`, wrapping lines wider than `width` (preferably after a space).
-fn wrapped_rows(font: &impl RaylibFont, text: &str, width: f32) -> Vec<Row> {
+fn wrapped_rows(text: &str, width: f32) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut line_start = 0;
     for (line, s) in text.split('\n').enumerate() {
         let chars: Vec<char> = s.chars().collect();
-        // measure_text adds spacing between glyphs; count it after each one.
+        // text_width adds spacing between glyphs; count it after each one.
         let widths: Vec<f32> = chars
             .iter()
             .map(|c| {
-                font.measure_text(c.encode_utf8(&mut [0; 4]), FONT_SIZE, SPACING)
-                    .x
+                text_width(c.encode_utf8(&mut [0; 4]), FONT_SIZE, SPACING)
                     + SPACING
             })
             .collect();
@@ -501,12 +492,10 @@ fn wrapped_rows(font: &impl RaylibFont, text: &str, width: f32) -> Vec<Row> {
 }
 
 /// Char boundary in `line` nearest to `x` (relative to the line start).
-fn column_at(font: &impl RaylibFont, line: &str, x: f32) -> usize {
+fn column_at(line: &str, x: f32) -> usize {
     let mut prev_width = 0.0;
     for (col, (byte, ch)) in line.char_indices().enumerate() {
-        let width = font
-            .measure_text(&line[..byte + ch.len_utf8()], FONT_SIZE, SPACING)
-            .x;
+        let width = text_width(&line[..byte + ch.len_utf8()], FONT_SIZE, SPACING);
         if x < (prev_width + width) / 2.0 {
             return col;
         }
@@ -516,22 +505,18 @@ fn column_at(font: &impl RaylibFont, line: &str, x: f32) -> usize {
 }
 
 /// Width of the first `col` chars of `line`.
-fn prefix_width(font: &impl RaylibFont, line: &str, col: usize) -> f32 {
+fn prefix_width(line: &str, col: usize) -> f32 {
     let end = line.char_indices().nth(col).map_or(line.len(), |(b, _)| b);
-    font.measure_text(&line[..end], FONT_SIZE, SPACING).x
+    text_width(&line[..end], FONT_SIZE, SPACING)
 }
 
 /// Draw the editor in `rect` and handle the mouse: focus, placing the cursor,
 /// drag and shift-click selection, scrolling and the scrollbar. Long lines wrap
 /// when `state.wrap` is set; otherwise they scroll sideways (Shift+wheel).
-/// `camera` maps `rect`'s coordinates to the screen (rotation is not
-/// supported) and is used to clip the text. Returns true when the mouse wheel
-/// was consumed.
-pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
-    d: &mut D,
-    camera: &Camera2D,
-    font: &impl RaylibFont,
-    rect: Rectangle,
+/// Returns true when the mouse wheel was consumed.
+pub fn draw_text_editor(
+    d: &mut Canvas,
+    rect: Rect,
     state: &mut TextEditorState,
     mouse: &TextEditorMouse,
     alpha: f32,
@@ -542,10 +527,10 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
     let selection_color = Color::new(38, 79, 120, a(255.0));
     let text_x = rect.x + PADDING;
     // Leave room for the vertical scrollbar on the right.
-    let text_width = rect.width - PADDING * 2.0 - SCROLLBAR_WIDTH;
+    let wrap_width = rect.width - PADDING * 2.0 - SCROLLBAR_WIDTH;
 
     state.rows = if state.wrap {
-        wrapped_rows(font, &state.text, text_width)
+        wrapped_rows(&state.text, wrap_width)
     } else {
         logical_rows(&state.text)
     };
@@ -559,21 +544,21 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
         let widest = state
             .text
             .split('\n')
-            .map(|l| font.measure_text(l, FONT_SIZE, SPACING).x)
+            .map(|l| text_width(l, FONT_SIZE, SPACING))
             .fold(0.0, f32::max);
         // A little extra so the cursor after the last char stays visible.
-        f32::max(widest + FONT_SIZE - text_width, 0.0)
+        f32::max(widest + FONT_SIZE - wrap_width, 0.0)
     };
 
-    d.draw_rectangle_rec(rect, Color::new(30, 30, 30, a(255.0)));
+    d.fill_rect(rect, Color::new(30, 30, 30, a(255.0)));
     let border = if state.focused {
         Color::new(0, 170, 255, a(255.0))
     } else {
         Color::new(80, 80, 80, a(255.0))
     };
-    d.draw_rectangle_lines_ex(rect, 1.0, border);
+    d.stroke_rect(rect, 1.0, border);
 
-    let wheel_consumed = mouse.wheel != 0.0 && rect.check_collision_point_rec(mouse.pos);
+    let wheel_consumed = mouse.wheel != 0.0 && rect.contains(mouse.pos);
     if wheel_consumed {
         if mouse.shift && !state.wrap {
             state.scroll_x -= mouse.wheel * 30.0;
@@ -583,7 +568,7 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
     }
 
     // A click on the scrollbar track is not also a text click.
-    let track = Rectangle::new(
+    let track = Rect::new(
         rect.x + rect.width - SCROLLBAR_WIDTH + 1.0,
         rect.y + 1.0,
         SCROLLBAR_WIDTH - 2.0,
@@ -591,11 +576,11 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
     );
     let scrollbar_hit = mouse
         .click
-        .is_some_and(|c| track.check_collision_point_rec(c));
+        .is_some_and(|c| track.contains(c));
 
     // Char position under a point; points above or below the text clamp to
     // its ends.
-    let pos_at_point = |state: &TextEditorState, p: Vector2| {
+    let pos_at_point = |state: &TextEditorState, p: Vec2| {
         let row = ((p.y - rect.y - PADDING + state.scroll_y) / LINE_HEIGHT).floor();
         if row < 0.0 {
             return 0;
@@ -603,7 +588,6 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
         match state.rows.get(row as usize) {
             Some(r) => {
                 let col = column_at(
-                    font,
                     row_text(&state.text, r),
                     p.x - text_x + state.scroll_x,
                 );
@@ -616,7 +600,7 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
     if let Some(click) = mouse.click
         && !scrollbar_hit
     {
-        let inside = rect.check_collision_point_rec(click);
+        let inside = rect.contains(click);
         if inside {
             let pos = pos_at_point(state, click);
             let extend = mouse.shift && state.focused;
@@ -662,11 +646,11 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
         }
         if !state.wrap {
             let row = &state.rows[cursor_row];
-            let cx = prefix_width(font, row_text(&state.text, row), cursor_col);
+            let cx = prefix_width(row_text(&state.text, row), cursor_col);
             if cx < state.scroll_x {
                 state.scroll_x = cx;
-            } else if cx > state.scroll_x + text_width {
-                state.scroll_x = cx - text_width;
+            } else if cx > state.scroll_x + wrap_width {
+                state.scroll_x = cx - wrap_width;
             }
         }
     }
@@ -674,15 +658,7 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
     state.scroll_x = state.scroll_x.clamp(0.0, max_scroll_x);
 
     {
-        let to_screen = |p: Vector2| (p - camera.target) * camera.zoom + camera.offset;
-        let tl = to_screen(Vector2::new(rect.x, rect.y));
-        let br = to_screen(Vector2::new(rect.x + rect.width, rect.y + rect.height));
-        let mut d = d.begin_scissor_mode(
-            tl.x as i32,
-            tl.y as i32,
-            (br.x - tl.x) as i32,
-            (br.y - tl.y) as i32,
-        );
+        let mut d = d.clip(rect);
 
         let x = text_x - state.scroll_x;
         let sel = state.selection();
@@ -700,12 +676,12 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
             if !sel.is_empty() && sel.start <= row.end && sel.end > row.start {
                 let from = sel.start.max(row.start) - row.start;
                 let to = sel.end.min(row.end) - row.start;
-                let x0 = x + prefix_width(font, text, from);
-                let mut x1 = x + prefix_width(font, text, to);
+                let x0 = x + prefix_width(text, from);
+                let mut x1 = x + prefix_width(text, to);
                 if sel.end > row.end && !row.wraps {
                     x1 += FONT_SIZE / 3.0;
                 }
-                d.draw_rectangle_rec(Rectangle::new(x0, y, x1 - x0, LINE_HEIGHT), selection_color);
+                d.fill_rect(Rect::new(x0, y, x1 - x0, LINE_HEIGHT), selection_color);
             }
 
             // Highlight whole lines (once each), then cut the spans to this row.
@@ -733,21 +709,16 @@ pub fn draw_text_editor<D: RaylibDraw + RaylibScissorModeExt>(
             }
             draw_highlighted_line(
                 &mut d,
-                font,
                 text,
                 &row_spans,
-                Vector2::new(x, y),
+                Vec2::new(x, y),
                 text_color,
                 alpha,
             );
 
             if state.focused && state.cursor_visible && i == cursor_row {
-                let cx = x + prefix_width(font, text, cursor_col);
-                d.draw_line_v(
-                    Vector2::new(cx, y),
-                    Vector2::new(cx, y + LINE_HEIGHT),
-                    text_color,
-                );
+                let cx = x + prefix_width(text, cursor_col);
+                d.fill_rect(Rect::new(cx, y, 1.0, LINE_HEIGHT), text_color);
             }
         }
     }
@@ -785,11 +756,10 @@ fn row_text<'a>(text: &'a str, row: &Row) -> &'a str {
 
 /// Draw `line` piece by piece: spans in their colors, gaps in `default`.
 fn draw_highlighted_line(
-    d: &mut impl RaylibDraw,
-    font: &impl RaylibFont,
+    d: &mut Canvas,
     line: &str,
     spans: &[Span],
-    origin: Vector2,
+    origin: Vec2,
     default: Color,
     alpha: f32,
 ) {
@@ -816,16 +786,15 @@ fn draw_highlighted_line(
         if text.is_empty() {
             continue;
         }
-        d.draw_text_ex(
-            font,
+        d.text(
             text,
-            Vector2::new(x, origin.y),
+            Vec2::new(x, origin.y),
             FONT_SIZE,
             SPACING,
             color,
         );
-        // measure_text leaves out the spacing that would follow the last glyph.
-        x += font.measure_text(text, FONT_SIZE, SPACING).x + SPACING;
+        // text_width leaves out the spacing that would follow the last glyph.
+        x += text_width(text, FONT_SIZE, SPACING) + SPACING;
     }
 }
 

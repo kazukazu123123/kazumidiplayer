@@ -3,7 +3,7 @@ use crate::player::{PlayerCommand, PlayerFeedback, PlayerHandle, PlayerState};
 use crate::ui_components::piano_keyboard;
 use crate::utils::get_note_color_by_track_channel;
 use crate::window_manager;
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -345,77 +345,9 @@ impl AppState {
         self.playback.last_seek_sent_ns = None;
     }
 
-    pub fn draw_keyboard(
-        &mut self,
-        d: &mut impl RaylibDraw,
-        window: &window_manager::Window,
-        keyboard_shader: &mut Shader,
-        layout_texture: &Texture2D,
-        hit_texture: &Texture2D,
-        override_rect: Option<Rectangle>,
-    ) {
-        let (wx, wy, ww, wh) = if let Some(r) = override_rect {
-            (r.x, r.y, r.width, r.height)
-        } else {
-            let x = window.rectangle.left() as f32;
-            let y = (window.rectangle.top() + window.get_window_titlebar_height()) as f32;
-            let w = window.rectangle.width as f32;
-            let h = (window.rectangle.height - window.get_window_titlebar_height()) as f32;
-            (x, y, w, h)
-        };
-
-        let loc_hit = keyboard_shader.get_shader_location("hit_data_texture");
-        let loc_playback_y = keyboard_shader.get_shader_location("playback_y");
-        let loc_valid = keyboard_shader.get_shader_location("is_texture_valid");
-        let loc_kb_mode = keyboard_shader.get_shader_location("u_kb_mode");
-
-        // Feed the per-key hit texture so the shader lights up sounding keys. The
-        // texture is 128x1, so the sampled row (`playback_y`) is always 0. The hit
-        // sampler must live on texture unit 1; binding it via the manual rlgl slot
-        // calls below avoids clobbering texture0 (the layout) bound by the draw.
-        keyboard_shader.set_shader_value(loc_valid, 1.0f32);
-        keyboard_shader.set_shader_value(loc_playback_y, 0.0f32);
-        keyboard_shader.set_shader_value(loc_kb_mode, 1.0f32);
-        // Safety: rlgl FFI that manipulate the active GL texture slot. `hit_texture.id`
-        // is a valid GL texture owned by raylib for the duration of this call.
-        unsafe {
-            raylib::ffi::rlActiveTextureSlot(1);
-            raylib::ffi::rlEnableTexture(hit_texture.id);
-        }
-        keyboard_shader.set_shader_value(loc_hit, 1i32);
-
-        {
-            let mut d_shader = d.begin_shader_mode(keyboard_shader);
-            d_shader.draw_texture_pro(
-                layout_texture,
-                Rectangle::new(
-                    0.0,
-                    0.0,
-                    layout_texture.width as f32,
-                    layout_texture.height as f32,
-                ),
-                Rectangle::new(wx, wy, ww, wh),
-                Vector2::new(0.0, 0.0),
-                0.0,
-                Color::WHITE,
-            );
-        }
-
-        keyboard_shader.set_shader_value(loc_kb_mode, 0.0f32);
-        keyboard_shader.set_shader_value(loc_valid, 0.0f32);
-
-        // Safety: unbind the hit texture from slot 1 and restore the active slot to
-        // 0 so subsequent draws are unaffected.
-        unsafe {
-            raylib::ffi::rlActiveTextureSlot(1);
-            raylib::ffi::rlDisableTexture();
-            raylib::ffi::rlActiveTextureSlot(0);
-        }
-    }
-
     pub fn draw_keyboard_channels(
         &self,
-        d: &mut impl RaylibDraw,
+        d: &mut Canvas,
         window: &window_manager::Window,
         active_notes: &[Option<(u16, u8)>; 128],
         origin_x: f32,
@@ -451,8 +383,8 @@ impl AppState {
             let (r, g, b) = get_note_color_by_track_channel(u16::MAX, channel as u8);
             let channel_color = Color::new(r, g, b, 255);
             let bg = Color::new(18, 18, 18, 255);
-            d.draw_rectangle(x as i32, row_y as i32, w as i32, row_h.ceil() as i32, bg);
-            d.draw_text(
+            d.fill_px(x as i32, row_y as i32, w as i32, row_h.ceil() as i32, bg);
+            d.label(
                 &format!("{:02}", channel + 1),
                 (x + 6.0) as i32,
                 (row_y + (row_h - 12.0) * 0.5) as i32,
@@ -463,7 +395,7 @@ impl AppState {
             // Fill the key area with the inactive white-key color first so that
             // any 1px gaps caused by integer rounding/sub-pixel positioning are
             // invisible instead of showing the dark background.
-            d.draw_rectangle(
+            d.fill_px(
                 key_x as i32,
                 row_y as i32,
                 key_w as i32,
@@ -474,14 +406,14 @@ impl AppState {
             for note in 0..128u8 {
                 if !piano_keyboard::is_black_key(note) {
                     let (nx, nw) = regions[note as usize];
-                    let key_rect = Rectangle::new(key_x + nx, row_y, nw.max(1.0), row_h);
+                    let key_rect = Rect::new(key_x + nx, row_y, nw.max(1.0), row_h);
                     let color = if channel_notes[channel][note as usize] {
                         channel_color
                     } else {
                         Color::new(225, 225, 225, 255)
                     };
-                    d.draw_rectangle_rec(key_rect, color);
-                    d.draw_rectangle_lines_ex(key_rect, 1.0, Color::new(55, 55, 55, 255));
+                    d.fill_rect(key_rect, color);
+                    d.stroke_rect(key_rect, 1.0, Color::new(55, 55, 55, 255));
                 }
             }
 
@@ -489,14 +421,14 @@ impl AppState {
                 if piano_keyboard::is_black_key(note) {
                     let (nx, nw) = regions[note as usize];
                     let key_h = row_h * 0.65;
-                    let key_rect = Rectangle::new(key_x + nx, row_y, nw.max(1.0), key_h.max(2.0));
+                    let key_rect = Rect::new(key_x + nx, row_y, nw.max(1.0), key_h.max(2.0));
                     let color = if channel_notes[channel][note as usize] {
                         channel_color
                     } else {
                         Color::new(20, 20, 20, 255)
                     };
-                    d.draw_rectangle_rec(key_rect, color);
-                    d.draw_rectangle_lines_ex(key_rect, 1.0, Color::new(0, 0, 0, 255));
+                    d.fill_rect(key_rect, color);
+                    d.stroke_rect(key_rect, 1.0, Color::new(0, 0, 0, 255));
                 }
             }
         }

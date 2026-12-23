@@ -1,16 +1,16 @@
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Rect, Vec2};
 
 pub fn draw_scrollbar(
-    d: &mut impl RaylibDraw,
-    track_rect: Rectangle,
+    d: &mut Canvas,
+    track_rect: Rect,
     content_height: f32,
     viewport_height: f32,
     scroll_y: &mut f32,
     dragging: &mut bool,
     drag_start_y: &mut f32,
     drag_start_scroll: &mut f32,
-    mouse_pos: Vector2,
-    click_pos: Option<Vector2>,
+    mouse_pos: Vec2,
+    click_pos: Option<Vec2>,
     is_mouse_down: bool,
     alpha: f32,
 ) -> bool {
@@ -34,17 +34,17 @@ pub fn draw_scrollbar(
         track_height
     };
     let thumb_y = track_top + (*scroll_y / max_scroll) * (track_height - thumb_height);
-    let thumb_rect = Rectangle::new(track_rect.x, thumb_y, track_rect.width, thumb_height);
+    let thumb_rect = Rect::new(track_rect.x, thumb_y, track_rect.width, thumb_height);
 
     // Click handling: thumb drag start or page scroll on empty track area
     if let Some(cp) = click_pos {
-        if thumb_rect.check_collision_point_rec(cp) {
+        if thumb_rect.contains(cp) {
             // Drag start on thumb
             *dragging = true;
             *drag_start_y = mouse_pos.y;
             *drag_start_scroll = *scroll_y;
             interacted = true;
-        } else if track_rect.check_collision_point_rec(cp) {
+        } else if track_rect.contains(cp) {
             // Page scroll on empty track area
             if cp.y < thumb_rect.y {
                 *scroll_y = (*scroll_y - viewport_height).clamp(0.0, max_scroll);
@@ -74,10 +74,10 @@ pub fn draw_scrollbar(
     // Track
     // Float rects: truncating y and height separately left the thumb up to
     // 1px short of the track's bottom when scrolled to the end.
-    d.draw_rectangle_rec(track_rect, Color::new(60, 60, 60, (200.0 * alpha) as u8));
+    d.fill_rect(track_rect, Color::new(60, 60, 60, (200.0 * alpha) as u8));
 
     // Thumb
-    d.draw_rectangle_rec(thumb_rect, Color::new(120, 120, 120, (230.0 * alpha) as u8));
+    d.fill_rect(thumb_rect, Color::new(120, 120, 120, (230.0 * alpha) as u8));
 
     interacted
 }

@@ -1,9 +1,9 @@
-use raylib::prelude::*;
+use crate::gfx::Rect;
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone)]
 pub struct BlurRequest {
-    pub blur_region: Rectangle,
+    pub blur_region: Rect,
     pub blur_strength: u16,
 }
 
@@ -18,7 +18,7 @@ impl BlurRequester {
         }
     }
 
-    pub fn apply_blur(&mut self, blur_region: Rectangle, blur_strength: Option<u16>) {
+    pub fn apply_blur(&mut self, blur_region: Rect, blur_strength: Option<u16>) {
         let blur_strength = blur_strength.unwrap_or(5);
 
         self.requests.push_back(BlurRequest {

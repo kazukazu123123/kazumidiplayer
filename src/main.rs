@@ -3,6 +3,8 @@ mod audio_engine;
 mod audio_limiter;
 mod blur_requester;
 mod flip_3d;
+mod gfx;
+mod input;
 mod kazumidiparser_cursor;
 mod kdmapi;
 mod midi_parser_worker;
@@ -19,9 +21,19 @@ mod window_manager;
 use app_state::AppState;
 use flip_3d::Flip3D;
 use player::{PlayerCommand, PlayerFeedback, PlayerHandle, PlayerState};
-use raylib::prelude::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc;
+use std::time::Duration;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
+use winit::window::{CursorIcon, Window, WindowId};
 
+use crate::gfx::{Bend, Canvas, Color, Rect, RenderOutcome, Renderer, Target, Texture, Vec2};
+use crate::input::{Input, KeyCode};
 use crate::window_manager::WindowManager;
 
 fn animate_toggle(condition: bool, value: &mut f32, dt: f32, speed: f32) {
@@ -79,220 +91,418 @@ fn compute_integrated_keyboard_height(content_width: f32, content_height: f32) -
         .max(0.0)
 }
 
+/// Initial size of the window's content, in UI pixels.
+const WINDOW_SIZE: (u32, u32) = (800, 400);
+
+/// Physical pixels per UI pixel. The UI is laid out in physical pixels, except
+/// on macOS, where that would be tiny: there it uses points and the system
+/// scales the picture up.
+fn ui_scale(window: &Window) -> f64 {
+    if cfg!(target_os = "macos") {
+        window.scale_factor()
+    } else {
+        1.0
+    }
+}
+
+fn ui_size(window: &Window, size: PhysicalSize<u32>) -> (u32, u32) {
+    let scale = ui_scale(window);
+    let scaled = |v: u32| (v as f64 / scale).round() as u32;
+    (scaled(size.width), scaled(size.height))
+}
+
+/// Raise the system timer to 1 ms. By default Windows rounds timeouts up to
+/// about 16 ms, which is too coarse for the player and piano roll threads.
+#[cfg(windows)]
+fn raise_timer_resolution() {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(period_ms: u32) -> u32;
+    }
+    // Safety: takes no pointers. It lasts until the process exits.
+    unsafe { timeBeginPeriod(1) };
+}
+
 fn main() {
-    let mut app_state = AppState::new();
+    #[cfg(windows)]
+    raise_timer_resolution();
 
-    let mut window_manager = WindowManager::new();
-    let piano_roll_window_handle = window_manager.new_window("Piano Roll", 50, 50, 128, 150);
-    window_manager.set_window_min_size(piano_roll_window_handle, Some(100), Some(80));
-
-    let controls_window_handle = window_manager.new_window("Player Controls", 50, 250, 350, 110);
-    window_manager.set_window_min_size(controls_window_handle, Some(280), Some(110));
-    window_manager.set_window_max_size(controls_window_handle, None, Some(110));
-
-    let piano_keyboard_window_handle =
-        window_manager.new_window("Piano Keyboard", 50, 370, 800, 80);
-    window_manager.set_window_min_size(piano_keyboard_window_handle, Some(300), Some(40));
-
-    let piano_keyboard_channel_window_handle =
-        window_manager.new_window("Piano Keyboard Channel", 50, 470, 800, 320);
-    window_manager.set_window_min_size(piano_keyboard_channel_window_handle, Some(300), Some(160));
-
-    // Debug builds: ViSQOL graph of the prerender Opus stream.
-    #[cfg(debug_assertions)]
-    let visqol_window_handle = window_manager.new_window("Audio ViSQOL (debug)", 50, 810, 800, 220);
-    #[cfg(debug_assertions)]
-    window_manager.set_window_min_size(visqol_window_handle, Some(300), Some(120));
-    #[cfg(debug_assertions)]
-    window_manager.set_window_visible(visqol_window_handle, false);
-
-    let (mut rl, thread) = raylib::init()
-        .size(800, 400)
-        .resizable()
-        .title("KazuMIDIPlayer")
-        .vsync()
-        .msaa_4x()
-        .build();
-
-    rl.set_exit_key(None);
-
-    let (tx_commands_to_player, rx_commands_from_main) = mpsc::channel::<PlayerCommand>();
-    let (tx_feedback_to_main, rx_feedback_from_player) = mpsc::channel::<PlayerFeedback>();
-
-    // The output arrives asynchronously (an engine may take a while to open);
-    // until then the player runs silent.
-    let startup_audio_engine = audio_engine::EngineSelection::from_index(app_state.settings.audio_engine);
-    let mut pending_audio_engine = Some((startup_audio_engine, startup_audio_engine.start()));
-    let engine = PlayerHandle::spawn(rx_commands_from_main, tx_feedback_to_main, None);
-    engine.set_audio_buffer_secs(app_state.settings.audio_buffer_secs);
-
-    let mut render_texture = rl
-        .load_render_texture(
-            &thread,
-            rl.get_screen_width() as u32,
-            rl.get_screen_height() as u32,
-        )
-        .expect("Failed to create render texture");
-    render_texture.set_texture_filter(&thread, TextureFilter::TEXTURE_FILTER_BILINEAR);
-
-    let mut blur_intermediate_texture = rl
-        .load_render_texture(
-            &thread,
-            rl.get_screen_width() as u32,
-            rl.get_screen_height() as u32,
-        )
-        .expect("Failed to create render texture");
-    blur_intermediate_texture.set_texture_filter(&thread, TextureFilter::TEXTURE_FILTER_BILINEAR);
-
-    // Screen-sized layer for the FPS / statistics readouts. They are
-    // composited into the scene texture above every window, so no
-    // window can cover them, but the overlay backdrop blur still
-    // applies to them like the rest of the scene.
-    let mut readouts_texture = rl
-        .load_render_texture(
-            &thread,
-            rl.get_screen_width() as u32,
-            rl.get_screen_height() as u32,
-        )
-        .expect("Failed to create readouts texture");
-    readouts_texture.set_texture_filter(&thread, TextureFilter::TEXTURE_FILTER_BILINEAR);
-
-    // Per-window content render textures (frame + content together)
-    let mut content_rts: std::collections::HashMap<i32, RenderTexture2D> =
-        std::collections::HashMap::new();
-    // Extra vertical padding stored per-window (only Piano Keyboard uses it for bend).
-    let mut content_rt_padding: std::collections::HashMap<i32, f32> =
-        std::collections::HashMap::new();
-
-    let blur_shader_src = include_str!("../gaussian_blur.fs");
-    let mut blur_shader = rl.load_shader_from_memory(&thread, None, Some(blur_shader_src));
-    if blur_shader.id == 0 {
-        eprintln!("[WARN] Failed to load gaussian_blur.fs shader");
+    let event_loop = match EventLoop::new() {
+        Ok(event_loop) => event_loop,
+        Err(e) => {
+            eprintln!("[ERROR] Cannot open a window: {e}");
+            std::process::exit(1);
+        }
+    };
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut launcher = Launcher::default();
+    if let Err(e) = event_loop.run_app(&mut launcher) {
+        launcher.error = Some(e.to_string());
     }
-    let blur_rect_uv_loc = blur_shader.get_shader_location("blur_rect_uv");
-    let blur_radius_loc = blur_shader.get_shader_location("blur_radius");
-    let blur_direction_loc = blur_shader.get_shader_location("direction");
-
-    let piano_keyboard_shader_src = include_str!("../piano_keyboard.fs");
-    let mut piano_keyboard_shader =
-        rl.load_shader_from_memory(&thread, None, Some(piano_keyboard_shader_src));
-    if piano_keyboard_shader.id == 0 {
-        eprintln!("[WARN] Failed to load piano_keyboard.fs shader");
+    if let Some(e) = launcher.error {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(1);
     }
+}
 
-    let window_bend_shader_src = include_str!("../window_bend.fs");
-    let mut window_bend_shader =
-        rl.load_shader_from_memory(&thread, None, Some(window_bend_shader_src));
-    if window_bend_shader.id == 0 {
-        eprintln!("[WARN] Failed to load window_bend.fs shader");
-    }
-    let wb_bend_loc = window_bend_shader.get_shader_location("u_bend");
-    let wb_bend_range_loc = window_bend_shader.get_shader_location("u_bend_range");
-    let wb_max_bend_loc = window_bend_shader.get_shader_location("u_max_bend_degrees");
-    let wb_win_width_loc = window_bend_shader.get_shader_location("u_win_width");
-    let wb_win_height_loc = window_bend_shader.get_shader_location("u_win_height");
-    let wb_curve_power_loc = window_bend_shader.get_shader_location("u_curve_power");
-    let wb_window_top_uv_loc = window_bend_shader.get_shader_location("u_window_top_uv");
-    let wb_window_bottom_uv_loc = window_bend_shader.get_shader_location("u_window_bottom_uv");
+/// Starts the app once the event loop is running (windows can only be created
+/// from then on) and passes events on to it.
+#[derive(Default)]
+struct Launcher {
+    app: Option<App>,
+    error: Option<String>,
+}
 
-    // Keyboard Layout Texture (Initial)
-    let mut keyboard_layout_image = Image::gen_image_color(800, 80, Color::BLANK);
-    ui_components::piano_keyboard::draw_piano_keyboard_layout_to_image(
-        &mut keyboard_layout_image,
-        800.0,
-        80.0,
-    );
-    let mut keyboard_layout_texture = rl
-        .load_texture_from_image(&thread, &keyboard_layout_image)
-        .expect("Failed to create keyboard layout texture");
-    keyboard_layout_texture.set_texture_filter(&thread, TextureFilter::TEXTURE_FILTER_POINT);
-
-    // Per-key "hit" data for the keyboard shader: a 128x1 texture where column
-    // `note` holds the active voice's color (alpha 255) when that key is sounding,
-    // or transparent when idle. Updated each frame from the player's active notes.
-    let keyboard_hit_image = Image::gen_image_color(128, 1, Color::BLANK);
-    let mut keyboard_hit_texture = rl
-        .load_texture_from_image(&thread, &keyboard_hit_image)
-        .expect("Failed to create keyboard hit texture");
-    keyboard_hit_texture.set_texture_filter(&thread, TextureFilter::TEXTURE_FILTER_POINT);
-
-    let mut current_layout_width = 800;
-    let mut current_layout_height = 80;
-    let mut last_integrate_keyboard = app_state.settings.integrate_keyboard;
-    let mut last_piano_roll_fullscreen = app_state.settings.piano_roll_fullscreen;
-    // Rectangle and z-order of the piano roll window, saved when the
-    // fullscreen piano roll starts so it can be restored as it was.
-    let mut saved_roll_layout: Option<(window_manager::Rectangle, i32)> = None;
-    // Whether the player controls are currently docked to the top of
-    // the application window, and the rectangle the window had before
-    // docking, so it can be restored as it was.
-    let mut last_controls_docked = false;
-    let mut saved_controls_rect: Option<window_manager::Rectangle> = None;
-    let mut dock_strip_h: i32 = 0;
-    let mut last_screen_size = (0, 0);
-
-    // Piano roll: scans ahead of the playhead on its own threads and hands the
-    // render thread finished windows lock-free (see piano_roll.rs). Seeks, new
-    // files and lookahead are handled inside `update`.
-    let mut piano_roll_worker = piano_roll::PianoRoll::new();
-    let mut pitch_bend_window_offset = 0;
-    let mut pitch_bend_window_y_offset = 0;
-    let mut pitch_bend_spring_position = Vector2::zero();
-    let mut pitch_bend_spring_velocity = Vector2::zero();
-
-    let mut flip_3d = Flip3D::new();
-
-    // A file named on the command line (an icon drop, Open With, a terminal)
-    // opens through the same path as a window drop's first file.
-    if let Some(path) = std::env::args().nth(1) {
-        if std::path::Path::new(&path).is_file() {
-            app_state.handle_file_drop(&path, &tx_commands_to_player);
+impl ApplicationHandler for Launcher {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.app.is_some() {
+            return;
+        }
+        match App::new(event_loop) {
+            Ok(app) => self.app = Some(app),
+            Err(e) => {
+                self.error = Some(e);
+                event_loop.exit();
+            }
         }
     }
 
-    while !rl.window_should_close() {
-        if rl.is_window_resized() {
-            render_texture = rl
-                .load_render_texture(
-                    &thread,
-                    rl.get_screen_width() as u32,
-                    rl.get_screen_height() as u32,
-                )
-                .expect("Failed to recreate render texture");
-            render_texture.set_texture_filter(&thread, TextureFilter::TEXTURE_FILTER_BILINEAR);
-
-            blur_intermediate_texture = rl
-                .load_render_texture(
-                    &thread,
-                    rl.get_screen_width() as u32,
-                    rl.get_screen_height() as u32,
-                )
-                .expect("Failed to recreate render texture");
-            blur_intermediate_texture
-                .set_texture_filter(&thread, TextureFilter::TEXTURE_FILTER_BILINEAR);
-
-            readouts_texture = rl
-                .load_render_texture(
-                    &thread,
-                    rl.get_screen_width() as u32,
-                    rl.get_screen_height() as u32,
-                )
-                .expect("Failed to recreate readouts texture");
-            readouts_texture.set_texture_filter(&thread, TextureFilter::TEXTURE_FILTER_BILINEAR);
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(app) = &mut self.app else { return };
+        app.input.handle_event(&event, ui_scale(&app.window));
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                let (width, height) = ui_size(&app.window, size);
+                app.renderer.resize(width, height);
+            }
+            // Moving to a monitor with another scale keeps the size in pixels,
+            // like everything drawn in the window.
+            WindowEvent::ScaleFactorChanged {
+                mut inner_size_writer,
+                ..
+            } if cfg!(not(target_os = "macos")) => {
+                let _ = inner_size_writer.request_inner_size(app.window.inner_size());
+            }
+            WindowEvent::RedrawRequested if !app.is_minimized() => {
+                app.input.begin_frame();
+                app.frame();
+                app.input.end_frame();
+                // Also asked for in `about_to_wait`, but that does not run while
+                // Windows is moving or resizing the window.
+                app.window.request_redraw();
+            }
+            _ => {}
         }
+    }
 
-        while let Ok(feedback) = rx_feedback_from_player.try_recv() {
-            app_state.handle_player_feedback(feedback, &engine, &tx_commands_to_player);
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(app) = &self.app
+            && !app.is_minimized()
+        {
+            app.window.request_redraw();
         }
+    }
 
-        if rl.is_file_dropped() {
-            let dropped_files = rl.load_dropped_files();
-            if let Some(path) = dropped_files.paths().first() {
-                app_state.handle_file_drop(path, &tx_commands_to_player);
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Stop and join the piano-roll worker before teardown, so it is never
+        // force-killed mid-allocation (which can deadlock process exit on Windows).
+        if let Some(app) = &mut self.app {
+            app.piano_roll_worker.shutdown();
+        }
+    }
+}
+
+type PendingAudioEngine = Option<(
+    audio_engine::EngineSelection,
+    mpsc::Receiver<Result<audio_engine::OutputStream, String>>,
+)>;
+
+/// Everything that lives as long as the window. The fields drop in order, so
+/// the window goes last, after everything that draws to it.
+struct App {
+    piano_roll_worker: piano_roll::PianoRoll,
+    pending_audio_engine: PendingAudioEngine,
+    engine: PlayerHandle,
+    tx_commands_to_player: mpsc::Sender<PlayerCommand>,
+    rx_feedback_from_player: mpsc::Receiver<PlayerFeedback>,
+    /// The open file dialog, until it answers.
+    file_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
+    app_state: AppState,
+
+    window_manager: WindowManager,
+    piano_roll_window_handle: i32,
+    controls_window_handle: i32,
+    piano_keyboard_window_handle: i32,
+    piano_keyboard_channel_window_handle: i32,
+    #[cfg(debug_assertions)]
+    visqol_window_handle: i32,
+    flip_3d: Flip3D,
+
+    last_integrate_keyboard: bool,
+    last_piano_roll_fullscreen: bool,
+    /// Rectangle and z-order of the piano roll window, saved when the
+    /// fullscreen piano roll starts so it can be restored as it was.
+    saved_roll_layout: Option<(window_manager::Rectangle, i32)>,
+    /// Whether the player controls are currently docked to the top of
+    /// the application window, and the rectangle the window had before
+    /// docking, so it can be restored as it was.
+    last_controls_docked: bool,
+    saved_controls_rect: Option<window_manager::Rectangle>,
+    dock_strip_h: i32,
+    last_screen_size: (i32, i32),
+
+    pitch_bend_window_offset: i32,
+    pitch_bend_window_y_offset: i32,
+    pitch_bend_spring_position: Vec2,
+    pitch_bend_spring_velocity: Vec2,
+
+    /// The whole desktop, before it goes to the screen.
+    scene_texture: Texture,
+    blur_intermediate_texture: Texture,
+    /// Screen-sized layer for the FPS / statistics readouts. They are
+    /// composited into the scene texture above every window, so no
+    /// window can cover them, but the overlay backdrop blur still
+    /// applies to them like the rest of the scene.
+    readouts_texture: Texture,
+    /// Per-window content textures (frame + content together).
+    content_rts: HashMap<i32, Texture>,
+    /// Extra vertical padding stored per-window (only Piano Keyboard uses it for bend).
+    content_rt_padding: HashMap<i32, f32>,
+    /// The key map for the keyboard shader, made for a keyboard of
+    /// `current_layout_width` x `current_layout_height`.
+    keyboard_layout_texture: Texture,
+    current_layout_width: i32,
+    current_layout_height: i32,
+    /// Per-key "hit" data for the keyboard shader: a 128x1 texture where column
+    /// `note` holds the active voice's color (alpha 255) when that key is sounding,
+    /// or transparent when idle. Updated each frame from the player's active notes.
+    keyboard_hit_texture: Texture,
+
+    input: Input,
+    clipboard: Option<arboard::Clipboard>,
+    cursor: CursorIcon,
+    ime_allowed: bool,
+    canvas: Canvas,
+    renderer: Renderer,
+    window: Arc<Window>,
+}
+
+impl App {
+    fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
+        let app_state = AppState::new();
+
+        let attributes = Window::default_attributes()
+            .with_title("KazuMIDIPlayer")
+            // Shown once the renderer is ready, so it never flashes empty.
+            .with_visible(false);
+        let (width, height) = WINDOW_SIZE;
+        let attributes = if cfg!(target_os = "macos") {
+            attributes.with_inner_size(LogicalSize::new(width, height))
+        } else {
+            attributes.with_inner_size(PhysicalSize::new(width, height))
+        };
+        let window = event_loop
+            .create_window(attributes)
+            .map_err(|e| format!("cannot open a window: {e}"))?;
+        let window = Arc::new(window);
+        // Shortcuts are plain letter keys, which an input method would swallow.
+        window.set_ime_allowed(false);
+        let size = ui_size(&window, window.inner_size());
+        let display: OwnedDisplayHandle = event_loop.owned_display_handle();
+        let vsync = app_state.settings.vsync_enabled;
+        let (renderer, canvas) = Renderer::new(window.clone(), display, size, vsync)?;
+
+        let mut window_manager = WindowManager::new();
+        let piano_roll_window_handle = window_manager.new_window("Piano Roll", 50, 50, 128, 150);
+        window_manager.set_window_min_size(piano_roll_window_handle, Some(100), Some(80));
+
+        let controls_window_handle = window_manager.new_window("Player Controls", 50, 250, 350, 110);
+        window_manager.set_window_min_size(controls_window_handle, Some(280), Some(110));
+        window_manager.set_window_max_size(controls_window_handle, None, Some(110));
+
+        let piano_keyboard_window_handle =
+            window_manager.new_window("Piano Keyboard", 50, 370, 800, 80);
+        window_manager.set_window_min_size(piano_keyboard_window_handle, Some(300), Some(40));
+
+        let piano_keyboard_channel_window_handle =
+            window_manager.new_window("Piano Keyboard Channel", 50, 470, 800, 320);
+        window_manager.set_window_min_size(piano_keyboard_channel_window_handle, Some(300), Some(160));
+
+        // Debug builds: ViSQOL graph of the prerender Opus stream.
+        #[cfg(debug_assertions)]
+        let visqol_window_handle = window_manager.new_window("Audio ViSQOL (debug)", 50, 810, 800, 220);
+        #[cfg(debug_assertions)]
+        window_manager.set_window_min_size(visqol_window_handle, Some(300), Some(120));
+        #[cfg(debug_assertions)]
+        window_manager.set_window_visible(visqol_window_handle, false);
+
+        let (tx_commands_to_player, rx_commands_from_main) = mpsc::channel::<PlayerCommand>();
+        let (tx_feedback_to_main, rx_feedback_from_player) = mpsc::channel::<PlayerFeedback>();
+
+        // The output arrives asynchronously (an engine may take a while to open);
+        // until then the player runs silent.
+        let startup_audio_engine = audio_engine::EngineSelection::from_index(app_state.settings.audio_engine);
+        let pending_audio_engine = Some((startup_audio_engine, startup_audio_engine.start()));
+        let engine = PlayerHandle::spawn(rx_commands_from_main, tx_feedback_to_main, None);
+        engine.set_audio_buffer_secs(app_state.settings.audio_buffer_secs);
+
+        let gfx = canvas.gfx();
+        let (width, height) = renderer.size();
+        let (layout_width, layout_height) = (800, 80);
+        let layout_image =
+            ui_components::piano_keyboard::piano_keyboard_layout_image(layout_width, layout_height);
+
+        let mut app = Self {
+            // Piano roll: scans ahead of the playhead on its own threads and hands the
+            // render thread finished windows lock-free (see piano_roll.rs). Seeks, new
+            // files and lookahead are handled inside `update`.
+            piano_roll_worker: piano_roll::PianoRoll::new(),
+            pending_audio_engine,
+            engine,
+            tx_commands_to_player,
+            rx_feedback_from_player,
+            file_dialog: None,
+
+            window_manager,
+            piano_roll_window_handle,
+            controls_window_handle,
+            piano_keyboard_window_handle,
+            piano_keyboard_channel_window_handle,
+            #[cfg(debug_assertions)]
+            visqol_window_handle,
+            flip_3d: Flip3D::new(),
+
+            last_integrate_keyboard: app_state.settings.integrate_keyboard,
+            last_piano_roll_fullscreen: app_state.settings.piano_roll_fullscreen,
+            saved_roll_layout: None,
+            last_controls_docked: false,
+            saved_controls_rect: None,
+            dock_strip_h: 0,
+            last_screen_size: (0, 0),
+            app_state,
+
+            pitch_bend_window_offset: 0,
+            pitch_bend_window_y_offset: 0,
+            pitch_bend_spring_position: Vec2::ZERO,
+            pitch_bend_spring_velocity: Vec2::ZERO,
+
+            scene_texture: gfx.render_target(width, height),
+            blur_intermediate_texture: gfx.render_target(width, height),
+            readouts_texture: gfx.render_target(width, height),
+            content_rts: HashMap::new(),
+            content_rt_padding: HashMap::new(),
+            keyboard_layout_texture: gfx.texture_from_image(&layout_image),
+            current_layout_width: layout_width as i32,
+            current_layout_height: layout_height as i32,
+            keyboard_hit_texture: gfx.texture(128, 1),
+
+            input: Input::new(),
+            clipboard: arboard::Clipboard::new().ok(),
+            cursor: CursorIcon::Default,
+            ime_allowed: false,
+            canvas,
+            renderer,
+            window,
+        };
+
+        // A file named on the command line (an icon drop, Open With, a terminal)
+        // opens through the same path as a window drop's first file.
+        if let Some(path) = std::env::args().nth(1) {
+            if std::path::Path::new(&path).is_file() {
+                app.app_state
+                    .handle_file_drop(&path, &app.tx_commands_to_player);
             }
         }
 
-        if let Some((audio_engine, rx)) = &pending_audio_engine {
+        app.window.set_visible(true);
+        app.window.request_redraw();
+        Ok(app)
+    }
+
+    /// Minimized windows have nothing to draw. The player keeps going without us.
+    fn is_minimized(&self) -> bool {
+        let size = self.window.inner_size();
+        size.width == 0 || size.height == 0 || self.window.is_minimized().unwrap_or(false)
+    }
+
+    /// Update everything and draw one frame.
+    fn frame(&mut self) {
+        let &mut Self {
+            ref mut piano_roll_worker,
+            ref mut pending_audio_engine,
+            ref engine,
+            ref tx_commands_to_player,
+            ref rx_feedback_from_player,
+            ref mut file_dialog,
+            ref mut app_state,
+            ref mut window_manager,
+            piano_roll_window_handle,
+            controls_window_handle,
+            piano_keyboard_window_handle,
+            piano_keyboard_channel_window_handle,
+            #[cfg(debug_assertions)]
+            visqol_window_handle,
+            ref mut flip_3d,
+            ref mut last_integrate_keyboard,
+            ref mut last_piano_roll_fullscreen,
+            ref mut saved_roll_layout,
+            ref mut last_controls_docked,
+            ref mut saved_controls_rect,
+            ref mut dock_strip_h,
+            ref mut last_screen_size,
+            ref mut pitch_bend_window_offset,
+            ref mut pitch_bend_window_y_offset,
+            ref mut pitch_bend_spring_position,
+            ref mut pitch_bend_spring_velocity,
+            ref mut scene_texture,
+            ref mut blur_intermediate_texture,
+            ref mut readouts_texture,
+            ref mut content_rts,
+            ref mut content_rt_padding,
+            ref mut keyboard_layout_texture,
+            ref mut current_layout_width,
+            ref mut current_layout_height,
+            ref keyboard_hit_texture,
+            ref input,
+            ref mut clipboard,
+            ref mut cursor,
+            ref mut ime_allowed,
+            ref mut canvas,
+            ref mut renderer,
+            ref window,
+        } = self;
+
+        let (width, height) = renderer.size();
+        let (screen_width, screen_height) = (width as i32, height as i32);
+        if (scene_texture.width(), scene_texture.height()) != (width, height) {
+            let gfx = canvas.gfx();
+            *scene_texture = gfx.render_target(width, height);
+            *blur_intermediate_texture = gfx.render_target(width, height);
+            *readouts_texture = gfx.render_target(width, height);
+        }
+
+        while let Ok(feedback) = rx_feedback_from_player.try_recv() {
+            app_state.handle_player_feedback(feedback, engine, tx_commands_to_player);
+        }
+
+        if let Some(path) = input.dropped_files().first() {
+            app_state.handle_file_drop(&path.to_string_lossy(), tx_commands_to_player);
+        }
+        if let Some(rx) = file_dialog {
+            match rx.try_recv() {
+                Ok(path) => {
+                    *file_dialog = None;
+                    if let Some(path) = path {
+                        app_state.handle_file_drop(&path.to_string_lossy(), tx_commands_to_player);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => *file_dialog = None,
+            }
+        }
+
+        if let Some((audio_engine, rx)) = &*pending_audio_engine {
             match rx.try_recv() {
                 Ok(Ok(stream)) => {
                     engine.set_output(Some(stream));
@@ -301,7 +511,7 @@ fn main() {
                             Some((format!("{} ready", audio_engine.label()), false));
                         app_state.ui.audio_banner_timer = 0.0;
                     }
-                    pending_audio_engine = None;
+                    *pending_audio_engine = None;
                 }
                 Ok(Err(e)) => {
                     eprintln!(
@@ -310,7 +520,7 @@ fn main() {
                     );
                     app_state.ui.audio_banner = Some((format!("{}: {e}", audio_engine.label()), true));
                     app_state.ui.audio_banner_timer = 0.0;
-                    pending_audio_engine = None;
+                    *pending_audio_engine = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     // Keep a loading banner up until the result arrives.
@@ -318,7 +528,7 @@ fn main() {
                         app_state.ui.audio_banner_timer = 0.0;
                     }
                 }
-                Err(mpsc::TryRecvError::Disconnected) => pending_audio_engine = None,
+                Err(mpsc::TryRecvError::Disconnected) => *pending_audio_engine = None,
             }
         }
 
@@ -328,36 +538,39 @@ fn main() {
         let playback_position_ns = engine.position_ns();
         let pitch_bend_normalized = engine.get_pitch_bend_normalized();
         let pitch_bend_range = engine.get_pitch_bend_range();
-        if !rl.is_window_maximized() && !rl.is_window_minimized() && !rl.is_window_fullscreen() {
+        if !window.is_maximized() && window.fullscreen().is_none() {
             let target_x = if app_state.settings.pitch_bend_move_window_enabled {
                 pitch_bend_normalized.clamp(-1.0, 1.0) * (pitch_bend_range.max(0.0) / 12.0) * 40.0
             } else {
                 0.0
             };
-            let target = Vector2::new(target_x, (target_x / 10.0).sin() * 20.0);
+            let target = Vec2::new(target_x, (target_x / 10.0).sin() * 20.0);
             let [mass, stiffness, damping] = app_state.settings.pitch_bend_spring_parameters;
             // Small semi-implicit integration steps keep stiff springs stable.
-            let dt = rl.get_frame_time().clamp(0.0, 0.1);
+            let dt = input.frame_time().clamp(0.0, 0.1);
             let steps = (dt / 0.001).ceil().max(1.0) as u32;
             let step = dt / steps as f32;
             for _ in 0..steps {
-                let acceleration = ((target - pitch_bend_spring_position) * stiffness as f32
-                    - pitch_bend_spring_velocity * damping as f32)
+                let acceleration = ((target - *pitch_bend_spring_position) * stiffness as f32
+                    - *pitch_bend_spring_velocity * damping as f32)
                     * (1.0 / mass.max(1) as f32);
-                pitch_bend_spring_velocity += acceleration * step;
-                pitch_bend_spring_position += pitch_bend_spring_velocity * step;
+                *pitch_bend_spring_velocity += acceleration * step;
+                *pitch_bend_spring_position += *pitch_bend_spring_velocity * step;
             }
             let offset = pitch_bend_spring_position.x.round() as i32;
             let y_offset = pitch_bend_spring_position.y.round() as i32;
-            if offset != pitch_bend_window_offset || y_offset != pitch_bend_window_y_offset {
+            if offset != *pitch_bend_window_offset || y_offset != *pitch_bend_window_y_offset {
                 // Apply only the offset delta so manual window moves are preserved.
-                let position = rl.get_window_position();
-                rl.set_window_position(
-                    position.x.round() as i32 + offset - pitch_bend_window_offset,
-                    position.y.round() as i32 + y_offset - pitch_bend_window_y_offset,
-                );
-                pitch_bend_window_offset = offset;
-                pitch_bend_window_y_offset = y_offset;
+                if let Ok(position) = window.outer_position() {
+                    let scale = ui_scale(window);
+                    let moved = |from: i32, by: i32| from + (by as f64 * scale).round() as i32;
+                    window.set_outer_position(PhysicalPosition::new(
+                        moved(position.x, offset - *pitch_bend_window_offset),
+                        moved(position.y, y_offset - *pitch_bend_window_y_offset),
+                    ));
+                }
+                *pitch_bend_window_offset = offset;
+                *pitch_bend_window_y_offset = y_offset;
             }
         }
         let mut duration_ns = engine.duration_ns();
@@ -370,21 +583,21 @@ fn main() {
         }
 
         // Update layout when integration setting changes
-        if app_state.settings.integrate_keyboard != last_integrate_keyboard {
-            current_layout_width = -1; // Force layout update
-            last_integrate_keyboard = app_state.settings.integrate_keyboard;
+        if app_state.settings.integrate_keyboard != *last_integrate_keyboard {
+            *current_layout_width = -1; // Force layout update
+            *last_integrate_keyboard = app_state.settings.integrate_keyboard;
         }
 
         // Apply a fullscreen piano roll toggle: on, the piano roll becomes
         // a background layer covering the whole application window
         // (the other windows stay visible and usable above it); off, its
         // saved rectangle and z-order are restored.
-        if app_state.settings.piano_roll_fullscreen != last_piano_roll_fullscreen {
-            last_piano_roll_fullscreen = app_state.settings.piano_roll_fullscreen;
-            current_layout_width = -1; // Force layout update
+        if app_state.settings.piano_roll_fullscreen != *last_piano_roll_fullscreen {
+            *last_piano_roll_fullscreen = app_state.settings.piano_roll_fullscreen;
+            *current_layout_width = -1; // Force layout update
             if app_state.settings.piano_roll_fullscreen {
                 if let Some(window) = window_manager.get_window(piano_roll_window_handle) {
-                    saved_roll_layout = Some((window.rectangle, window.z_order));
+                    *saved_roll_layout = Some((window.rectangle, window.z_order));
                 }
                 window_manager.send_window_to_back(piano_roll_window_handle);
                 window_manager.set_window_background(piano_roll_window_handle, true);
@@ -393,8 +606,8 @@ fn main() {
                     window_manager::Rectangle::new(
                         0,
                         0,
-                        rl.get_screen_width(),
-                        rl.get_screen_height(),
+                        screen_width,
+                        screen_height,
                     ),
                 );
             } else {
@@ -414,12 +627,12 @@ fn main() {
         // background so input cannot drag or resize it. Undocking
         // restores the rectangle it had before docking.
         let controls_docked = app_state.settings.piano_roll_fullscreen && app_state.settings.dock_controls_top;
-        if controls_docked != last_controls_docked {
-            last_controls_docked = controls_docked;
+        if controls_docked != *last_controls_docked {
+            *last_controls_docked = controls_docked;
             if controls_docked {
                 if let Some(window) = window_manager.get_window(controls_window_handle) {
-                    saved_controls_rect = Some(window.rectangle);
-                    dock_strip_h = window.rectangle.height - window.get_window_titlebar_height();
+                    *saved_controls_rect = Some(window.rectangle);
+                    *dock_strip_h = window.rectangle.height - window.get_window_titlebar_height();
                 }
                 window_manager.set_window_background(controls_window_handle, true);
             } else {
@@ -433,28 +646,28 @@ fn main() {
                         window_manager::Rectangle::new(
                             0,
                             0,
-                            rl.get_screen_width(),
-                            rl.get_screen_height(),
+                            screen_width,
+                            screen_height,
                         ),
                     );
                 }
             }
         }
         if controls_docked {
-            let screen_w = rl.get_screen_width();
-            let screen_h = rl.get_screen_height();
+            let screen_w = screen_width;
+            let screen_h = screen_height;
             window_manager.set_window_rectangle(
                 controls_window_handle,
-                window_manager::Rectangle::new(0, 0, screen_w, dock_strip_h),
+                window_manager::Rectangle::new(0, 0, screen_w, *dock_strip_h),
             );
             window_manager.set_window_rectangle(
                 piano_roll_window_handle,
-                window_manager::Rectangle::new(0, dock_strip_h, screen_w, screen_h - dock_strip_h),
+                window_manager::Rectangle::new(0, *dock_strip_h, screen_w, screen_h - *dock_strip_h),
             );
         }
 
         // Limit dt to prevent physics explosion on lag (max 100ms)
-        let dt = rl.get_frame_time().min(0.1);
+        let dt = input.frame_time().min(0.1);
 
         // Update toggle animations
         let anim_speed = 10.0;
@@ -594,10 +807,10 @@ fn main() {
             app_state.settings.integrate_keyboard,
             piano_roll_window_handle,
             piano_keyboard_window_handle,
-            &mut window_manager,
-            rl.get_screen_width(),
-            rl.get_screen_height(),
-            &engine,
+            window_manager,
+            screen_width,
+            screen_height,
+            engine,
             is_midi_loaded,
             is_loading,
             st,
@@ -609,12 +822,12 @@ fn main() {
         // resizes so the roll layer always covers the whole window. The
         // window itself is a background layer, so nothing else can
         // move or resize it.
-        let screen_size = (rl.get_screen_width(), rl.get_screen_height());
-        if app_state.settings.piano_roll_fullscreen && screen_size != last_screen_size {
+        let screen_size = (screen_width, screen_height);
+        if app_state.settings.piano_roll_fullscreen && screen_size != *last_screen_size {
             // While the controls are docked, the roll starts below the
             // dock strip instead of covering the whole window.
-            let (roll_y, roll_h) = if last_controls_docked {
-                (dock_strip_h, screen_size.1 - dock_strip_h)
+            let (roll_y, roll_h) = if *last_controls_docked {
+                (*dock_strip_h, screen_size.1 - *dock_strip_h)
             } else {
                 (0, screen_size.1)
             };
@@ -623,7 +836,7 @@ fn main() {
                 window_manager::Rectangle::new(0, roll_y, screen_size.0, roll_h),
             );
         }
-        last_screen_size = screen_size;
+        *last_screen_size = screen_size;
 
         // Check if keyboard layout needs update
         let layout_update_needed = {
@@ -638,7 +851,7 @@ fn main() {
                     let content_h = (pr_win.rectangle.height - titlebar_h) as f32;
                     let w = content_w as i32;
                     let h = compute_integrated_keyboard_height(content_w, content_h) as i32;
-                    if w != current_layout_width || h != current_layout_height {
+                    if w != *current_layout_width || h != *current_layout_height {
                         Some((w, h))
                     } else {
                         None
@@ -650,7 +863,7 @@ fn main() {
                 if let Some(kb_win) = window_manager.get_window(piano_keyboard_window_handle) {
                     let w = kb_win.rectangle.width as i32;
                     let h = (kb_win.rectangle.height - kb_win.get_window_titlebar_height()) as i32;
-                    if w != current_layout_width || h != current_layout_height {
+                    if w != *current_layout_width || h != *current_layout_height {
                         Some((w, h))
                     } else {
                         None
@@ -666,33 +879,25 @@ fn main() {
             // would otherwise stretch to the new rectangle and snap back to the right key
             // widths only on release. One keyboard-sized image is cheap enough per frame.
             if w > 0 && h > 0 {
-                current_layout_width = w;
-                current_layout_height = h;
+                *current_layout_width = w;
+                *current_layout_height = h;
 
-                let mut layout_image = Image::gen_image_color(w, h, Color::BLANK);
-                ui_components::piano_keyboard::draw_piano_keyboard_layout_to_image(
-                    &mut layout_image,
-                    w as f32,
-                    h as f32,
+                let layout_image = ui_components::piano_keyboard::piano_keyboard_layout_image(
+                    w as u32, h as u32,
                 );
-                keyboard_layout_texture = rl
-                    .load_texture_from_image(&thread, &layout_image)
-                    .expect("Failed to recreate keyboard layout texture");
-                keyboard_layout_texture
-                    .set_texture_filter(&thread, TextureFilter::TEXTURE_FILTER_POINT);
+                *keyboard_layout_texture = canvas.gfx().texture_from_image(&layout_image);
             }
         }
 
         // Input
-        let raw_mouse_pos = rl.get_mouse_position();
-        // ... (rest of input handling remains the same)
+        let raw_mouse_pos = input.mouse();
         let screen_rect =
-            window_manager::Rectangle::new(0, 0, rl.get_screen_width(), rl.get_screen_height());
+            window_manager::Rectangle::new(0, 0, screen_width, screen_height);
         let mouse_point = window_manager::Point {
             x: raw_mouse_pos.x as i32,
             y: raw_mouse_pos.y as i32,
         };
-        let mouse_pos = Vector2::new(mouse_point.x as f32, mouse_point.y as f32);
+        let mouse_pos = Vec2::new(mouse_point.x as f32, mouse_point.y as f32);
 
         // Update overlay manager. The crash overlay wins over everything and is never
         // taken back down: once the player thread is gone the session is over, and any
@@ -720,38 +925,35 @@ fn main() {
 
         // Aero Flip 3D. Ctrl+Tab cycles forward, Ctrl+Shift+Tab backward.
         // Releasing Ctrl (or Enter) switches to the focused window; Esc cancels.
-        let ctrl_down = rl.is_key_down(KeyboardKey::KEY_LEFT_CONTROL)
-            || rl.is_key_down(KeyboardKey::KEY_RIGHT_CONTROL);
-        let shift_down = rl.is_key_down(KeyboardKey::KEY_LEFT_SHIFT)
-            || rl.is_key_down(KeyboardKey::KEY_RIGHT_SHIFT);
-        let tab_pressed = rl.is_key_pressed(KeyboardKey::KEY_TAB);
+        let ctrl_down = input.ctrl();
+        let shift_down = input.shift();
+        let tab_pressed = input.key_pressed(KeyCode::Tab);
         let overlay_blocks = app_state.ui.overlay_manager.blocks_input()
             || app_state.ui.overlay_manager.get_fade_t() > 0.0;
 
         if flip_3d.is_interactive() {
-            if overlay_blocks || rl.is_key_pressed(KeyboardKey::KEY_ESCAPE) {
+            if overlay_blocks || input.key_pressed(KeyCode::Escape) {
                 flip_3d.cancel();
             } else {
                 if tab_pressed {
                     flip_3d.cycle(if shift_down { -1 } else { 1 });
                 }
                 // Wheel up brings the card behind forward, like rolling the stack.
-                let flip_wheel = rl.get_mouse_wheel_move();
+                let flip_wheel = input.wheel();
                 if flip_wheel != 0.0 {
                     flip_3d.cycle(if flip_wheel > 0.0 { 1 } else { -1 });
                 }
-                if rl.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_LEFT) {
-                    flip_3d.click(rl.get_mouse_position(), &mut window_manager);
+                if input.left_pressed() {
+                    flip_3d.click(input.mouse(), window_manager);
                 }
-                if rl.is_key_pressed(KeyboardKey::KEY_ENTER)
-                    || rl.is_key_pressed(KeyboardKey::KEY_KP_ENTER)
+                if input.enter_pressed()
                     || !ctrl_down
                 {
-                    flip_3d.commit(&mut window_manager);
+                    flip_3d.commit(window_manager);
                 }
             }
         } else if !overlay_blocks && ctrl_down && tab_pressed {
-            flip_3d.open(&window_manager, if shift_down { -1 } else { 1 });
+            flip_3d.open(window_manager, if shift_down { -1 } else { 1 });
         }
         flip_3d.update(dt);
 
@@ -762,38 +964,38 @@ fn main() {
         if app_state.ui.overlay_manager.blocks_input() || flip_3d.is_active() {
             active_window_id = None;
             if !flip_3d.is_active() {
-                if rl.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_LEFT) {
+                if input.left_pressed() {
                     app_state.ui.last_input_event =
                         Some(window_manager::InputEvent::MouseDown(mouse_point));
-                } else if rl.is_mouse_button_released(MouseButton::MOUSE_BUTTON_LEFT) {
+                } else if input.left_released() {
                     app_state.ui.last_input_event =
                         Some(window_manager::InputEvent::MouseUp(mouse_point));
-                } else if rl.is_mouse_button_down(MouseButton::MOUSE_BUTTON_LEFT) {
+                } else if input.left_down() {
                     app_state.ui.last_input_event =
                         Some(window_manager::InputEvent::MouseMove(mouse_point));
                 }
             }
         } else {
             // Normal interaction with window_manager
-            if rl.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_LEFT) {
+            if input.left_pressed() {
                 active_window_id = window_manager.mouse_down(mouse_point, screen_rect);
                 if active_window_id.is_some() {
                     app_state.ui.last_input_event =
                         Some(window_manager::InputEvent::MouseDown(mouse_point));
                 }
-            } else if rl.is_mouse_button_released(MouseButton::MOUSE_BUTTON_LEFT) {
+            } else if input.left_released() {
                 active_window_id = window_manager.mouse_up(mouse_point);
                 app_state.ui.last_input_event = Some(window_manager::InputEvent::MouseUp(mouse_point));
             } else {
                 active_window_id = window_manager.mouse_move(mouse_point);
-                if rl.is_mouse_button_down(MouseButton::MOUSE_BUTTON_LEFT) {
+                if input.left_down() {
                     app_state.ui.last_input_event =
                         Some(window_manager::InputEvent::MouseMove(mouse_point));
                 }
             }
         }
 
-        let wheel = rl.get_mouse_wheel_move();
+        let wheel = input.wheel();
 
         // Refresh the keyboard hit texture from the notes sounding at the current
         // playback tick (position-based, derived from the piano-roll chunk). This
@@ -820,7 +1022,7 @@ fn main() {
                     }
                 }
             }
-            let _ = keyboard_hit_texture.update_texture(&hit_pixels);
+            keyboard_hit_texture.upload(&hit_pixels);
         }
 
         // Mouse-wheel anywhere (when no overlay is open) adjusts note scroll speed.
@@ -857,7 +1059,7 @@ fn main() {
             && !visqol_blocks_keys
         {
             if is_midi_loaded && !is_loading {
-                if rl.is_key_pressed(KeyboardKey::KEY_SPACE) {
+                if input.key_pressed(KeyCode::Space) {
                     if st == PlayerState::Playing {
                         tx_commands_to_player.send(PlayerCommand::Pause).ok();
                     } else {
@@ -870,32 +1072,37 @@ fn main() {
 
                 let jump_ns = 5_000_000_000; // 5 seconds
                 let base_pos = playback_position_ns;
-                if rl.is_key_pressed(KeyboardKey::KEY_RIGHT) {
+                if input.key_pressed(KeyCode::ArrowRight) {
                     let new_pos = (base_pos + jump_ns).min(duration_ns);
-                    app_state.handle_keyboard_seek(new_pos, &engine);
+                    app_state.handle_keyboard_seek(new_pos, engine);
                 }
-                if rl.is_key_pressed(KeyboardKey::KEY_LEFT) {
+                if input.key_pressed(KeyCode::ArrowLeft) {
                     let new_pos = base_pos.saturating_sub(jump_ns);
-                    app_state.handle_keyboard_seek(new_pos, &engine);
+                    app_state.handle_keyboard_seek(new_pos, engine);
                 }
             }
         }
 
-        if (rl.is_key_down(KeyboardKey::KEY_LEFT_CONTROL)
-            || rl.is_key_down(KeyboardKey::KEY_RIGHT_CONTROL))
-            && rl.is_key_pressed(KeyboardKey::KEY_O)
+        if input.ctrl()
+            && input.key_pressed(KeyCode::KeyO)
             && !flip_3d.is_active()
         {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("MIDI Files", &["mid", "midi", "kar"])
-                .pick_file()
-            {
-                let path_str = path.to_string_lossy().to_string();
-                app_state.handle_file_drop(&path_str, &tx_commands_to_player);
+            if file_dialog.is_none() {
+                // Shown without waiting for it, so playback stays on screen meanwhile.
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_parent(&**window)
+                    .add_filter("MIDI Files", &["mid", "midi", "kar"])
+                    .pick_file();
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let file = pollster::block_on(dialog);
+                    tx.send(file.map(|file| file.path().to_path_buf())).ok();
+                });
+                *file_dialog = Some(rx);
             }
         }
 
-        if rl.is_key_pressed(KeyboardKey::KEY_S) && !flip_3d.is_active() && !visqol_blocks_keys {
+        if input.key_pressed(KeyCode::KeyS) && !flip_3d.is_active() && !visqol_blocks_keys {
             if app_state.ui.overlay_manager.current_kind() == Some(app_state::AppOverlay::Settings) {
                 app_state.ui.overlay_manager.close();
             } else if !app_state.ui.overlay_manager.blocks_input() {
@@ -919,7 +1126,7 @@ fn main() {
             }
         }
 
-        if rl.is_key_pressed(KeyboardKey::KEY_P) && !flip_3d.is_active() && !visqol_blocks_keys {
+        if input.key_pressed(KeyCode::KeyP) && !flip_3d.is_active() && !visqol_blocks_keys {
             if app_state.ui.overlay_manager.current_kind() == Some(app_state::AppOverlay::TextEditor) {
                 if !app_state.ui.text_editor.focused {
                     app_state.ui.overlay_manager.close();
@@ -935,42 +1142,41 @@ fn main() {
 
         if app_state.ui.overlay_manager.current_kind() == Some(app_state::AppOverlay::TextEditor) {
             // First Escape drops the editor's focus, the next one closes the overlay.
-            let focus_dropped = app_state.ui.text_editor.update(&mut rl, dt);
-            if rl.is_key_pressed(KeyboardKey::KEY_ESCAPE) && !focus_dropped {
+            let focus_dropped = app_state.ui.text_editor.update(input, clipboard, dt);
+            if input.key_pressed(KeyCode::Escape) && !focus_dropped {
                 app_state.ui.overlay_manager.close();
             }
         }
 
-        // Drawing
-        let screen_width = rl.get_screen_width();
-        let screen_height = rl.get_screen_height();
-
-        // Cursor handling: only use window_manager cursors when overlay is NOT shown or fading
-        if app_state.ui.overlay_manager.blocks_input() || flip_3d.is_active() {
-            rl.set_mouse_cursor(MouseCursor::MOUSE_CURSOR_DEFAULT);
-        } else {
-            let cursor = window_manager.get_cursor_type(mouse_point);
-            match cursor {
-                window_manager::CursorType::ResizeEW => {
-                    rl.set_mouse_cursor(MouseCursor::MOUSE_CURSOR_RESIZE_EW)
-                }
-                window_manager::CursorType::ResizeNS => {
-                    rl.set_mouse_cursor(MouseCursor::MOUSE_CURSOR_RESIZE_NS)
-                }
-                window_manager::CursorType::ResizeNWSE => {
-                    rl.set_mouse_cursor(MouseCursor::MOUSE_CURSOR_RESIZE_NWSE)
-                }
-                window_manager::CursorType::ResizeNESW => {
-                    rl.set_mouse_cursor(MouseCursor::MOUSE_CURSOR_RESIZE_NESW)
-                }
-                window_manager::CursorType::NotAllowed => {
-                    rl.set_mouse_cursor(MouseCursor::MOUSE_CURSOR_NOT_ALLOWED)
-                }
-                _ => rl.set_mouse_cursor(MouseCursor::MOUSE_CURSOR_DEFAULT),
-            }
+        // Only the text editor takes text that needs an input method.
+        let wants_ime = app_state.ui.overlay_manager.current_kind()
+            == Some(app_state::AppOverlay::TextEditor)
+            && app_state.ui.text_editor.focused;
+        if wants_ime != *ime_allowed {
+            *ime_allowed = wants_ime;
+            window.set_ime_allowed(wants_ime);
         }
 
-        // Capture ViSQOL bitrate text-entry keys before entering drawing modes.
+        // Cursor handling: only use window_manager cursors when overlay is NOT shown or fading
+        let wanted_cursor =
+            if app_state.ui.overlay_manager.blocks_input() || flip_3d.is_active() {
+                CursorIcon::Default
+            } else {
+                match window_manager.get_cursor_type(mouse_point) {
+                    window_manager::CursorType::ResizeEW => CursorIcon::EwResize,
+                    window_manager::CursorType::ResizeNS => CursorIcon::NsResize,
+                    window_manager::CursorType::ResizeNWSE => CursorIcon::NwseResize,
+                    window_manager::CursorType::ResizeNESW => CursorIcon::NeswResize,
+                    window_manager::CursorType::NotAllowed => CursorIcon::NotAllowed,
+                    _ => CursorIcon::Default,
+                }
+            };
+        if wanted_cursor != *cursor {
+            *cursor = wanted_cursor;
+            window.set_cursor(wanted_cursor);
+        }
+
+        // Capture ViSQOL bitrate text-entry keys before drawing.
         #[cfg(debug_assertions)]
         let (
             visqol_typed,
@@ -985,28 +1191,18 @@ fn main() {
             visqol_shift,
             visqol_control,
         ) = if visqol_is_active {
-            let mut typed = Vec::new();
-            while let Some(ch) = rl.get_char_pressed() {
-                typed.push(ch);
-            }
-            let pressed = |rl: &RaylibHandle, key| {
-                rl.is_key_pressed(key) || rl.is_key_pressed_repeat(key)
-            };
             (
-                typed,
-                pressed(&rl, KeyboardKey::KEY_BACKSPACE),
-                pressed(&rl, KeyboardKey::KEY_DELETE),
-                pressed(&rl, KeyboardKey::KEY_LEFT),
-                pressed(&rl, KeyboardKey::KEY_RIGHT),
-                rl.is_key_pressed(KeyboardKey::KEY_HOME),
-                rl.is_key_pressed(KeyboardKey::KEY_END),
-                rl.is_key_pressed(KeyboardKey::KEY_ENTER)
-                    || rl.is_key_pressed(KeyboardKey::KEY_KP_ENTER),
-                rl.is_key_pressed(KeyboardKey::KEY_ESCAPE),
-                rl.is_key_down(KeyboardKey::KEY_LEFT_SHIFT)
-                    || rl.is_key_down(KeyboardKey::KEY_RIGHT_SHIFT),
-                rl.is_key_down(KeyboardKey::KEY_LEFT_CONTROL)
-                    || rl.is_key_down(KeyboardKey::KEY_RIGHT_CONTROL),
+                input.typed().to_vec(),
+                input.key_typed(KeyCode::Backspace),
+                input.key_typed(KeyCode::Delete),
+                input.key_typed(KeyCode::ArrowLeft),
+                input.key_typed(KeyCode::ArrowRight),
+                input.key_pressed(KeyCode::Home),
+                input.key_pressed(KeyCode::End),
+                input.enter_pressed(),
+                input.key_pressed(KeyCode::Escape),
+                input.shift(),
+                input.ctrl(),
             )
         } else {
             (
@@ -1024,7 +1220,7 @@ fn main() {
             )
         };
 
-        let is_mouse_down = rl.is_mouse_button_down(MouseButton::MOUSE_BUTTON_LEFT);
+        let is_mouse_down = input.left_down();
         let window_ids = window_manager.get_window_ids_sorted();
 
         // A fullscreen piano roll is frameless: no border and no titlebar,
@@ -1050,6 +1246,7 @@ fn main() {
         // screen space and off-screen content clips as an OS window would.
 
         // Phase 0: Ensure per-window render textures exist and are sized correctly.
+        let max_texture_size = canvas.gfx().max_texture_size() as i32;
         for &wid in &window_ids {
             if let Some(window) = window_manager.get_window(wid) {
                 if !window.visible {
@@ -1067,7 +1264,10 @@ fn main() {
                     || (wid == piano_roll_window_handle && app_state.settings.integrate_keyboard);
                 let needs_bend = needs_bend && app_state.settings.pitch_bend_window_enabled;
                 let padding = if needs_bend {
-                    compute_kb_bend_padding(base_w as f32, pitch_bend_range) as i32
+                    // Extreme ranges ask for more than a texture can hold.
+                    let max_padding = (max_texture_size - base_h).max(0) / 2;
+                    (compute_kb_bend_padding(base_w as f32, pitch_bend_range) as i32)
+                        .min(max_padding)
                 } else {
                     0
                 };
@@ -1076,25 +1276,19 @@ fn main() {
                 let rt_w_u = base_w as u32;
                 let rt_h_u = (base_h + 2 * padding) as u32;
                 if rt_w_u > 0 && rt_h_u > 0 {
-                    let needs_recreate = match content_rts.get(&wid) {
-                        Some(rt) => {
-                            rt.texture.width as u32 != rt_w_u || rt.texture.height as u32 != rt_h_u
-                        }
-                        None => true,
-                    };
-                    if needs_recreate {
-                        content_rts.remove(&wid);
-                        if let Ok(new_rt) = rl.load_render_texture(&thread, rt_w_u, rt_h_u) {
-                            content_rts.insert(wid, new_rt);
-                        }
+                    let fits = content_rts
+                        .get(&wid)
+                        .is_some_and(|rt| (rt.width(), rt.height()) == (rt_w_u, rt_h_u));
+                    if !fits {
+                        // Flip 3D shows the windows shrunk, from mipmaps.
+                        let rt = canvas.gfx().render_target_with_mipmaps(rt_w_u, rt_h_u);
+                        content_rts.insert(wid, rt);
                     }
                 }
             }
         }
 
-        let mut d = rl.begin_drawing(&thread);
-        // Clear the backbuffer before the final composite blit covers it.
-        d.clear_background(Color::BLACK);
+        renderer.begin_frame(canvas);
 
         // Phase 1: Render each window (frame + titlebar + content) into its private RT.
         for &wid in &window_ids {
@@ -1109,13 +1303,16 @@ fn main() {
             if rt_w <= 0 || rt_h + 2 * padding <= 0 {
                 continue;
             }
-            let win_rt = match content_rts.get_mut(&wid) {
+            let win_rt = match content_rts.get(&wid) {
                 Some(rt) => rt,
                 None => continue,
             };
             {
-                let mut d_rt = d.begin_texture_mode(&thread, win_rt);
-                d_rt.clear_background(Color::new(0, 0, 0, 0));
+                let d_rt = &mut *canvas;
+                d_rt.begin_pass(
+                    Target::Texture(win_rt.clone()),
+                    Some(Color::TRANSPARENT),
+                );
 
                 let titlebar_h = if (roll_frameless && wid == piano_roll_window_handle)
                     || (controls_frameless && wid == controls_window_handle)
@@ -1153,16 +1350,16 @@ fn main() {
 
                 // Border strips (shifted down by padding to leave room for bending)
                 if bt > 0 {
-                d_rt.draw_rectangle(0, padding, fw, bt, border_color);
-                d_rt.draw_rectangle(0, fh - bt + padding, fw, bt, border_color);
-                d_rt.draw_rectangle(
+                d_rt.fill_px(0, padding, fw, bt, border_color);
+                d_rt.fill_px(0, fh - bt + padding, fw, bt, border_color);
+                d_rt.fill_px(
                     0,
                     bt + padding,
                     bt,
                     titlebar_h + content_h as i32,
                     border_color,
                 );
-                d_rt.draw_rectangle(
+                d_rt.fill_px(
                     fw - bt,
                     bt + padding,
                     bt,
@@ -1172,7 +1369,7 @@ fn main() {
                 }
 
                 // Content background
-                d_rt.draw_rectangle(
+                d_rt.fill_px(
                     win_org,
                     win_org + titlebar_h + padding,
                     content_w as i32,
@@ -1182,7 +1379,7 @@ fn main() {
 
                 // Divider along the bottom of a docked controls strip.
                 if controls_frameless && wid == controls_window_handle {
-                    d_rt.draw_rectangle(
+                    d_rt.fill_px(
                         win_org,
                         win_org + titlebar_h + padding + content_h as i32 - 2,
                         content_w as i32,
@@ -1201,14 +1398,14 @@ fn main() {
                     wm_tb_inactive
                 };
                 let tb_color = Color::new(wm_tb.r, wm_tb.g, wm_tb.b, 255);
-                d_rt.draw_rectangle(
+                d_rt.fill_px(
                     win_org,
                     win_org + padding,
                     content_w as i32,
                     titlebar_h,
                     tb_color,
                 );
-                d_rt.draw_text(
+                d_rt.label(
                     &window.title,
                     win_org + 3,
                     win_org + 5 + padding,
@@ -1223,11 +1420,10 @@ fn main() {
                 let cw = content_w;
                 let ch = content_h;
 
-                // Apply a single content-area scissor for this window.
+                // Clip to the content area of this window.
                 // Individual content renderers no longer need to manage clipping themselves.
                 {
-                    let mut d_scissor =
-                        d_rt.begin_scissor_mode(cx as i32, cy as i32, cw as i32, ch as i32);
+                    let mut d_scissor = d_rt.clip(Rect::new(cx, cy, cw, ch));
 
                     match wid {
                         id if id == piano_roll_window_handle => {
@@ -1291,7 +1487,7 @@ fn main() {
                                         app_state.playback.is_dragging_seek,
                                     );
 
-                                    let roll_area = Rectangle::new(cx, cy, cw, roll_h);
+                                    let roll_area = Rect::new(cx, cy, cw, roll_h);
                                     let _draw_stats = piano_roll_worker.draw(
                                         &mut d_scissor,
                                         parser_data,
@@ -1315,19 +1511,16 @@ fn main() {
                             // Draw integrated keyboard if enabled
                             if app_state.settings.integrate_keyboard {
                                 let keyboard_rect =
-                                    Rectangle::new(cx, cy + ch - keyboard_h, cw, keyboard_h);
-                                app_state.draw_keyboard(
-                                    &mut d_scissor,
-                                    window,
-                                    &mut piano_keyboard_shader,
-                                    &keyboard_layout_texture,
-                                    &keyboard_hit_texture,
-                                    Some(keyboard_rect),
+                                    Rect::new(cx, cy + ch - keyboard_h, cw, keyboard_h);
+                                d_scissor.keyboard(
+                                    keyboard_layout_texture,
+                                    keyboard_hit_texture,
+                                    keyboard_rect,
                                 );
                             }
                         }
                         id if id == controls_window_handle => {
-                            let local_mouse = Vector2::new(
+                            let local_mouse = Vec2::new(
                                 mouse_pos.x - (window.rectangle.left() - bt) as f32,
                                 mouse_pos.y - (window.rectangle.top() - bt) as f32,
                             );
@@ -1420,13 +1613,13 @@ fn main() {
                                 let clamped_mouse_x = local_mouse.x.clamp(seek_x, seek_x + seek_w);
                                 let t = (clamped_mouse_x - seek_x) / seek_w;
                                 let seek_ns = (t as f64 * duration_ns as f64) as u64;
-                                app_state.start_seeking(seek_ns, &engine);
+                                app_state.start_seeking(seek_ns, engine);
                             }
 
                             let prev_speed = app_state.playback.playback_speed;
                             ui::draw_media_controls(
                                 &mut d_scissor,
-                                &tx_commands_to_player,
+                                tx_commands_to_player,
                                 is_loading,
                                 is_midi_loaded,
                                 engine.get_state(),
@@ -1448,18 +1641,17 @@ fn main() {
                             // Drag handling does not draw, so it can stay inside the scissor block.
                             if app_state.playback.is_dragging_seek && !app_state.ui.overlay_manager.is_active()
                             {
-                                if d_scissor.is_mouse_button_down(MouseButton::MOUSE_BUTTON_LEFT) {
+                                if input.left_down() {
                                     let seek_x = cx + 10.0;
                                     let seek_w = cw - 20.0;
                                     let clamped_mouse_x =
                                         local_mouse.x.clamp(seek_x, seek_x + seek_w);
                                     let t = (clamped_mouse_x - seek_x) / seek_w;
                                     let seek_ns = (t as f64 * duration_ns as f64) as u64;
-                                    app_state.update_seek_preview(seek_ns, &engine);
+                                    app_state.update_seek_preview(seek_ns, engine);
                                 }
 
-                                if d_scissor
-                                    .is_mouse_button_released(MouseButton::MOUSE_BUTTON_LEFT)
+                                if input.left_released()
                                 {
                                     app_state.release_seek();
                                 }
@@ -1468,13 +1660,10 @@ fn main() {
                         id if id == piano_keyboard_window_handle
                             && !app_state.settings.integrate_keyboard =>
                         {
-                            app_state.draw_keyboard(
-                                &mut d_scissor,
-                                window,
-                                &mut piano_keyboard_shader,
-                                &keyboard_layout_texture,
-                                &keyboard_hit_texture,
-                                Some(Rectangle::new(cx, cy, cw, ch)),
+                            d_scissor.keyboard(
+                                    keyboard_layout_texture,
+                                    keyboard_hit_texture,
+                                    Rect::new(cx, cy, cw, ch),
                             );
                         }
                         id if id == piano_keyboard_channel_window_handle => {
@@ -1489,7 +1678,7 @@ fn main() {
                         }
                         #[cfg(debug_assertions)]
                         id if id == visqol_window_handle => {
-                            let local_mouse = Vector2::new(
+                            let local_mouse = Vec2::new(
                                 mouse_pos.x - (window.rectangle.left() - bt) as f32,
                                 mouse_pos.y - (window.rectangle.top() - bt) as f32,
                             );
@@ -1551,7 +1740,7 @@ fn main() {
                             let click_pos = if allow_input {
                                 match current_event {
                                     Some(window_manager::InputEvent::MouseDown(p)) => {
-                                        Some(Vector2::new(p.x as f32, p.y as f32))
+                                        Some(Vec2::new(p.x as f32, p.y as f32))
                                     }
                                     _ => None,
                                 }
@@ -1607,207 +1796,122 @@ fn main() {
             }
         }
 
-        // Phase 2: Composite per-window RTs onto the global render_texture.
-        {
-            let mut d_rt = d.begin_texture_mode(&thread, &mut render_texture);
+        // FPS / statistics readouts, on their own layer.
+        if !flip_3d.is_active() {
+            let fps = 1.0 / input.frame_time();
+            canvas.begin_pass(
+                Target::Texture(readouts_texture.clone()),
+                Some(Color::TRANSPARENT),
+            );
+            // While the controls are docked, the top strip is theirs:
+            // the readouts move below it so they stay readable.
+            let top_offset = if controls_docked { *dock_strip_h } else { 0 };
+            canvas.label(
+                format!("FPS: {:.2}", fps).as_str(),
+                10,
+                10 + top_offset,
+                20,
+                Color::WHITE,
+            );
 
-            if flip_3d.is_active() {
-                // Same backdrop as the desktop, so the cards land on it seamlessly.
-                // The cards themselves are drawn straight to the backbuffer below.
-                d_rt.clear_background(Color::new(31, 31, 31, 255));
-            } else {
-                d_rt.clear_background(Color::new(31, 31, 31, 255));
+            // Statistics overlay, pinned to the top-right corner (toggled in Settings).
+            ui::draw_stats_overlay(canvas, app_state, engine, screen_width, top_offset);
+        }
 
-                for &wid in &window_ids {
-                    let window = match window_manager.get_window(wid) {
-                        Some(w) if w.visible => w,
-                        _ => continue,
-                    };
-                    let win_rt = match content_rts.get(&wid) {
-                        Some(rt) => rt,
-                        None => continue,
-                    };
+        // Phase 2: Composite the windows and the readouts into the scene.
+        canvas.begin_pass(
+            Target::Texture(scene_texture.clone()),
+            Some(Color::new(31, 31, 31, 255)),
+        );
+        // Flip 3D shows the bare backdrop, so its cards land on the desktop
+        // seamlessly. They are drawn straight to the screen below.
+        if !flip_3d.is_active() {
+            for &wid in &window_ids {
+                let window = match window_manager.get_window(wid) {
+                    Some(w) if w.visible => w,
+                    _ => continue,
+                };
+                let win_rt = match content_rts.get(&wid) {
+                    Some(rt) => rt,
+                    None => continue,
+                };
 
-                    let bt = eff_bt(wid);
-                    let rt_w = win_rt.texture.width as f32;
-                    let rt_h = win_rt.texture.height as f32;
-                    let screen_x = (window.rectangle.left() - bt) as f32;
-                    let screen_y = (window.rectangle.top() - bt) as f32;
+                let bt = eff_bt(wid);
+                let screen_x = (window.rectangle.left() - bt) as f32;
+                let screen_y = (window.rectangle.top() - bt) as f32;
 
-                    let needs_bend = wid == piano_keyboard_window_handle
-                        || (wid == piano_roll_window_handle && app_state.settings.integrate_keyboard);
-                    let needs_bend = needs_bend && app_state.settings.pitch_bend_window_enabled;
-                    if needs_bend {
-                        let win_w = (window.rectangle.width + 2 * bt) as f32;
-                        let win_h = (window.rectangle.height + 2 * bt) as f32;
-                        let padding = *content_rt_padding.get(&wid).unwrap_or(&0.0);
-                        let window_top_uv = padding / rt_h;
-                        let window_bottom_uv = 1.0 - padding / rt_h;
+                let needs_bend = wid == piano_keyboard_window_handle
+                    || (wid == piano_roll_window_handle && app_state.settings.integrate_keyboard);
+                let needs_bend = needs_bend && app_state.settings.pitch_bend_window_enabled;
+                if needs_bend {
+                    let win_w = (window.rectangle.width + 2 * bt) as f32;
+                    let win_h = (window.rectangle.height + 2 * bt) as f32;
+                    let padding = *content_rt_padding.get(&wid).unwrap_or(&0.0);
+                    canvas.bent_texture(
+                        win_rt,
+                        Vec2::new(screen_x, screen_y - padding),
+                        &Bend {
+                            amount: pitch_bend_normalized.clamp(-1.0, 1.0),
+                            range: pitch_bend_range.max(0.0),
+                            max_degrees: 15.0,
+                            window_size: Vec2::new(win_w, win_h),
+                            curve_power: 2.5,
+                            padding,
+                        },
+                    );
 
-                        window_bend_shader
-                            .set_shader_value(wb_bend_loc, pitch_bend_normalized.clamp(-1.0, 1.0));
-                        window_bend_shader
-                            .set_shader_value(wb_bend_range_loc, pitch_bend_range.max(0.0));
-                        window_bend_shader.set_shader_value(wb_max_bend_loc, 15.0f32);
-                        window_bend_shader.set_shader_value(wb_win_width_loc, win_w);
-                        window_bend_shader.set_shader_value(wb_win_height_loc, win_h);
-                        window_bend_shader.set_shader_value(wb_curve_power_loc, 2.5f32);
-                        window_bend_shader.set_shader_value(wb_window_top_uv_loc, window_top_uv);
-                        window_bend_shader
-                            .set_shader_value(wb_window_bottom_uv_loc, window_bottom_uv);
-
-                        {
-                            let mut d_sh = d_rt.begin_shader_mode(&mut window_bend_shader);
-                            d_sh.draw_texture_rec(
-                                win_rt,
-                                Rectangle::new(0.0, 0.0, rt_w, -rt_h),
-                                Vector2::new(screen_x, screen_y - padding),
-                                Color::WHITE,
-                            );
-                        }
-
-                        // Show the original window bounds while bending.
-                        if pitch_bend_normalized.abs() > 0.001 {
-                            d_rt.draw_rectangle_lines_ex(
-                                Rectangle::new(screen_x, screen_y, win_w, win_h),
-                                2.0,
-                                Color::RED,
-                            );
-                        }
-                    } else {
-                        d_rt.draw_texture_rec(
-                            win_rt,
-                            Rectangle::new(0.0, 0.0, rt_w, -rt_h),
-                            Vector2::new(screen_x, screen_y),
-                            Color::WHITE,
+                    // Show the original window bounds while bending.
+                    if pitch_bend_normalized.abs() > 0.001 {
+                        canvas.stroke_rect(
+                            Rect::new(screen_x, screen_y, win_w, win_h),
+                            2.0,
+                            Color::RED,
                         );
                     }
+                } else {
+                    canvas.texture(win_rt, Vec2::new(screen_x, screen_y));
                 }
             }
+            canvas.texture(readouts_texture, Vec2::ZERO);
         }
 
-        // FPS / statistics readouts: drawn on their own layer and
-        // composited into the scene texture above every window, so no
-        // window can cover them, but the overlay backdrop blur (Phase
-        // 4 below) still applies to them like the rest of the scene.
-        if !flip_3d.is_active() {
-            let fps = 1.0 / d.get_frame_time();
-            {
-                let mut d_rt = d.begin_texture_mode(&thread, &mut readouts_texture);
-                d_rt.clear_background(Color::new(0, 0, 0, 0));
-                // While the controls are docked, the top strip is theirs:
-                // the readouts move below it so they stay readable.
-                let top_offset = if controls_docked { dock_strip_h } else { 0 };
-                d_rt.draw_text(
-                    format!("FPS: {:.2}", fps).as_str(),
-                    10,
-                    10 + top_offset,
-                    20,
-                    Color::WHITE,
-                );
-
-                // Statistics overlay, pinned to the top-right corner (toggled in Settings).
-                ui::draw_stats_overlay(&mut d_rt, &app_state, &engine, screen_width, top_offset);
-            }
-            {
-                let mut d_rt = d.begin_texture_mode(&thread, &mut render_texture);
-                d_rt.draw_texture_rec(
-                    &readouts_texture,
-                    Rectangle::new(
-                        0.0,
-                        0.0,
-                        readouts_texture.texture.width as f32,
-                        -readouts_texture.texture.height as f32,
-                    ),
-                    Vector2::new(0.0, 0.0),
-                    Color::WHITE,
-                );
-            }
-        }
         // Phase 4: Blur request for overlays
         if app_state.ui.overlay_manager.blocks_input() {
             let eased_t = 1.0 - (1.0 - app_state.ui.overlay_manager.get_fade_t()).powi(2);
             let blur_strength = (eased_t * 8.0) as u16;
             if blur_strength > 0 {
                 app_state.ui.blur_requester.apply_blur(
-                    Rectangle::new(0.0, 0.0, screen_width as f32, screen_height as f32),
+                    Rect::new(0.0, 0.0, screen_width as f32, screen_height as f32),
                     Some(blur_strength),
                 );
             }
         }
 
-        let blur_requests = app_state.ui.blur_requester.consume_all();
-        if !blur_requests.is_empty() {
-            let screen_w = render_texture.texture.width as f32;
-            let screen_h = render_texture.texture.height as f32;
+        for request in app_state.ui.blur_requester.consume_all() {
+            let radius = request.blur_strength as f32;
+            let region = request.blur_region;
+            // One axis at a time, by way of the intermediate texture.
+            canvas.begin_pass(Target::Texture(blur_intermediate_texture.clone()), None);
+            canvas.blur(scene_texture, region, radius, Vec2::new(1.0, 0.0));
+            canvas.begin_pass(Target::Texture(scene_texture.clone()), None);
+            canvas.blur(blur_intermediate_texture, region, radius, Vec2::new(0.0, 1.0));
+        }
 
-            for request in blur_requests {
-                let uv_x = request.blur_region.x / screen_w;
-                let uv_y =
-                    (screen_h - request.blur_region.y - request.blur_region.height) / screen_h;
-                let uv_w = request.blur_region.width / screen_w;
-                let uv_h = request.blur_region.height / screen_h;
-
-                blur_shader.set_shader_value(blur_rect_uv_loc, [uv_x, uv_y, uv_w, uv_h]);
-                blur_shader.set_shader_value(blur_radius_loc, request.blur_strength as f32);
-
-                {
-                    // Pass 1: Horizontal blur from render_texture to blur_intermediate_texture
-                    blur_shader.set_shader_value(blur_direction_loc, [1.0f32, 0.0f32]);
-                    let mut d_rt2 = d.begin_texture_mode(&thread, &mut blur_intermediate_texture);
-                    let mut d_sh = d_rt2.begin_shader_mode(&mut blur_shader);
-                    d_sh.draw_texture_rec(
-                        &render_texture,
-                        Rectangle::new(
-                            0.0,
-                            0.0,
-                            render_texture.texture.width as f32,
-                            -render_texture.texture.height as f32,
-                        ),
-                        Vector2::new(0.0, 0.0),
-                        Color::WHITE,
-                    );
-                }
-
-                {
-                    // Pass 2: Vertical blur from blur_intermediate_texture back to render_texture
-                    blur_shader.set_shader_value(blur_direction_loc, [0.0f32, 1.0f32]);
-                    let mut d_rt = d.begin_texture_mode(&thread, &mut render_texture);
-                    let mut d_sh = d_rt.begin_shader_mode(&mut blur_shader);
-                    d_sh.draw_texture_rec(
-                        &blur_intermediate_texture,
-                        Rectangle::new(
-                            0.0,
-                            0.0,
-                            blur_intermediate_texture.texture.width as f32,
-                            -blur_intermediate_texture.texture.height as f32,
-                        ),
-                        Vector2::new(0.0, 0.0),
-                        Color::WHITE,
-                    );
-                }
+        for id in flip_3d.window_ids() {
+            if let Some(rt) = content_rts.get(id) {
+                canvas.generate_mipmaps(rt);
             }
         }
 
-        d.draw_texture_rec(
-            &render_texture,
-            Rectangle::new(
-                0.0,
-                0.0,
-                render_texture.texture.width as f32,
-                -render_texture.texture.height as f32,
-            ),
-            Vector2::new(0.0, 0.0),
-            Color::WHITE,
-        );
+        // Everything from here on goes to the screen.
+        canvas.begin_pass(Target::Screen, Some(Color::BLACK));
+        canvas.texture(scene_texture, Vec2::ZERO);
 
-        // Flip 3D draws to the backbuffer rather than render_texture because only
-        // the backbuffer is multisampled, and the tilted card edges need MSAA.
         flip_3d.draw(
-            &mut d,
-            &window_manager,
-            &content_rts,
-            &content_rt_padding,
+            canvas,
+            window_manager,
+            content_rts,
+            content_rt_padding,
             screen_width,
             screen_height,
         );
@@ -1816,18 +1920,19 @@ fn main() {
         // changes are forwarded to the player after the draw below.
         let prev_settings = (app_state.ui.overlay_manager.current_kind()
             == Some(app_state::AppOverlay::Settings))
-        .then(|| settings_sync::PrevSettings::snapshot(&app_state));
+        .then(|| settings_sync::PrevSettings::snapshot(app_state));
         let mut close_requested = false;
         app_state
             .ui.overlay_manager
             .draw(
-                &mut d,
+                canvas,
                 screen_width,
                 screen_height,
                 |d, fade_t, kind| match kind {
                     app_state::AppOverlay::Settings => {
                         if ui::draw_settings_overlay(
                             d,
+                            input,
                             screen_width,
                             screen_height,
                             fade_t,
@@ -1932,6 +2037,7 @@ fn main() {
                     app_state::AppOverlay::TextEditor => {
                         let (close, apply) = ui::draw_text_editor_overlay(
                             d,
+                            input,
                             screen_width,
                             screen_height,
                             fade_t,
@@ -1955,10 +2061,10 @@ fn main() {
             );
         if let Some(prev_settings) = &prev_settings {
             settings_sync::apply_settings_changes(
-                &mut app_state,
+                app_state,
                 prev_settings,
-                &engine,
-                &mut pending_audio_engine,
+                engine,
+                pending_audio_engine,
             );
         }
 
@@ -1966,7 +2072,7 @@ fn main() {
         // not be dimmed by the backdrop.
         if let Some(toast) = &app_state.playback.parse_toast {
             ui::draw_parse_toast(
-                &mut d,
+                canvas,
                 screen_width,
                 screen_height,
                 toast.fly_t(),
@@ -1981,7 +2087,7 @@ fn main() {
         if let Some((message, is_error)) = &app_state.ui.audio_banner {
             app_state.ui.audio_banner_timer += dt;
             ui::draw_audio_banner(
-                &mut d,
+                canvas,
                 screen_width,
                 screen_height,
                 app_state.ui.audio_banner_timer,
@@ -1991,14 +2097,16 @@ fn main() {
         }
 
         // Topmost layer.
-        ui::draw_pending_tooltip(&mut d, screen_width, screen_height);
+        ui::draw_pending_tooltip(canvas, screen_width, screen_height);
 
         if close_requested {
             app_state.ui.overlay_manager.close();
         }
-    }
 
-    // Stop and join the piano-roll worker before teardown, so it is never
-    // force-killed mid-allocation (which can deadlock process exit on Windows).
-    piano_roll_worker.shutdown();
+        renderer.set_vsync(app_state.settings.vsync_enabled);
+        if renderer.render(canvas) == RenderOutcome::Skipped {
+            // Nothing waited for the monitor, so do not spin.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

@@ -3,20 +3,13 @@ use crate::ui_components::numeric_slider::{NumericSliderInput, NumericSliderStat
 #[cfg(debug_assertions)]
 use crate::window_manager::InputEvent;
 #[cfg(debug_assertions)]
-use raylib::prelude::*;
-
-#[cfg(debug_assertions)]
-fn visqol_measure_text(text: &str, size: i32) -> i32 {
-    let c_text = std::ffi::CString::new(text).unwrap_or_default();
-    // Safety: a valid NUL-terminated string; the default font is loaded.
-    unsafe { raylib::ffi::MeasureText(c_text.as_ptr(), size) }
-}
+use crate::gfx::{Canvas, Color, Rect, Vec2, label_width};
 
 #[cfg(debug_assertions)]
 fn visqol_cursor_at(text: &str, x: f32, size: i32) -> usize {
     let mut best = (0, x.abs());
     for i in 1..=text.len() {
-        let d = (visqol_measure_text(&text[..i], size) as f32 - x).abs();
+        let d = (label_width(&text[..i], size) as f32 - x).abs();
         if d < best.1 {
             best = (i, d);
         }
@@ -30,7 +23,7 @@ fn visqol_cursor_at(text: &str, x: f32, size: i32) -> usize {
 /// Returns `true` if this frame's click landed inside `rect`.
 #[cfg(debug_assertions)]
 fn update_visqol_bitrate_field(
-    rect: Rectangle,
+    rect: Rect,
     value: &mut u32,
     state: &mut NumericSliderState,
     input: &NumericSliderInput,
@@ -41,7 +34,7 @@ fn update_visqol_bitrate_field(
 
     let mut clicked_inside = false;
     if let Some(click) = input.click_pos {
-        if rect.check_collision_point_rec(click) {
+        if rect.contains(click) {
             clicked_inside = true;
             if state.editing {
                 state.select_all = false;
@@ -132,8 +125,8 @@ fn update_visqol_bitrate_field(
 /// Draws the ViSQOL window bitrate text field box matching `numeric_slider.rs`.
 #[cfg(debug_assertions)]
 fn draw_visqol_bitrate_field_box(
-    d: &mut impl RaylibDraw,
-    rect: Rectangle,
+    d: &mut Canvas,
+    rect: Rect,
     value: u32,
     state: &NumericSliderState,
     accent: Color,
@@ -143,8 +136,8 @@ fn draw_visqol_bitrate_field_box(
 
     let border = Color::new(80, 80, 80, 255);
     let text_color = Color::new(240, 240, 240, 255);
-    d.draw_rectangle_rec(rect, Color::new(30, 30, 30, 255));
-    d.draw_rectangle_lines_ex(rect, 1.0, if state.editing { accent } else { border });
+    d.fill_rect(rect, Color::new(30, 30, 30, 255));
+    d.stroke_rect(rect, 1.0, if state.editing { accent } else { border });
     let idle = value.to_string();
     let text = if state.editing {
         state.edit_text.as_str()
@@ -154,18 +147,18 @@ fn draw_visqol_bitrate_field_box(
     let tx = (rect.x + FIELD_PAD) as i32;
     let ty = (rect.y + (rect.height - FONT_SIZE as f32) / 2.0) as i32;
     if state.editing && state.select_all && !text.is_empty() {
-        d.draw_rectangle(
+        d.fill_px(
             tx - 2,
             ty - 1,
-            visqol_measure_text(text, FONT_SIZE) + 4,
+            label_width(text, FONT_SIZE) + 4,
             FONT_SIZE + 2,
             Color::new(0, 90, 170, 255),
         );
     }
-    d.draw_text(text, tx, ty, FONT_SIZE, text_color);
+    d.label(text, tx, ty, FONT_SIZE, text_color);
     if state.editing && !state.select_all {
-        let cx = tx + visqol_measure_text(&text[..state.cursor.min(text.len())], FONT_SIZE) + 1;
-        d.draw_rectangle(cx, ty - 1, 1, FONT_SIZE + 2, text_color);
+        let cx = tx + label_width(&text[..state.cursor.min(text.len())], FONT_SIZE) + 1;
+        d.fill_px(cx, ty - 1, 1, FONT_SIZE + 2, text_color);
     }
 }
 
@@ -179,7 +172,7 @@ fn draw_visqol_bitrate_field_box(
 /// and numeric field).
 #[cfg(debug_assertions)]
 pub fn draw_visqol_window(
-    d: &mut impl RaylibDraw,
+    d: &mut Canvas,
     x: f32,
     y: f32,
     w: f32,
@@ -188,7 +181,7 @@ pub fn draw_visqol_window(
     is_pcm: bool,
     bitrate_kbps: &mut u32,
     input_event: Option<InputEvent>,
-    mouse_pos: Option<Vector2>,
+    mouse_pos: Option<Vec2>,
     is_mouse_down: bool,
     slider_dragging: &mut bool,
     bitrate_field: &mut NumericSliderState,
@@ -203,7 +196,7 @@ pub fn draw_visqol_window(
     let score_color = Color::new(90, 200, 120, 255);
     let bitrate_color = Color::new(230, 170, 60, 255);
 
-    d.draw_rectangle(
+    d.fill_px(
         x as i32,
         y as i32,
         w as i32,
@@ -228,7 +221,7 @@ pub fn draw_visqol_window(
     };
 
     // Numeric bitrate field at the top of the right rail.
-    let field_rect = Rectangle::new(rail_x + 4.0, y + 4.0, RAIL_W - 8.0, 22.0);
+    let field_rect = Rect::new(rail_x + 4.0, y + 4.0, RAIL_W - 8.0, 22.0);
     let field_clicked =
         update_visqol_bitrate_field(field_rect, bitrate_kbps, bitrate_field, field_input);
     if field_clicked || bitrate_field.editing {
@@ -237,15 +230,15 @@ pub fn draw_visqol_window(
 
     let track_cx = rail_x + RAIL_W * 0.5;
     let initial_handle_y = bitrate_y(*bitrate_kbps);
-    let initial_handle_rect = Rectangle::new(track_cx - 9.0, initial_handle_y - 5.0, 18.0, 10.0);
-    let hit_rect = Rectangle::new(rail_x + 4.0, plot_y - 5.0, RAIL_W - 8.0, plot_h + 10.0);
+    let initial_handle_rect = Rect::new(track_cx - 9.0, initial_handle_y - 5.0, 18.0, 10.0);
+    let hit_rect = Rect::new(rail_x + 4.0, plot_y - 5.0, RAIL_W - 8.0, plot_h + 10.0);
 
     if !bitrate_field.editing {
         if let Some(InputEvent::MouseDown(_)) = input_event {
             if !field_clicked {
                 if let Some(mp) = mouse_pos {
-                    if initial_handle_rect.check_collision_point_rec(mp)
-                        || hit_rect.check_collision_point_rec(mp)
+                    if initial_handle_rect.contains(mp)
+                        || hit_rect.contains(mp)
                     {
                         *slider_dragging = true;
                         *bitrate_kbps = bitrate_from_y(mp.y);
@@ -269,7 +262,7 @@ pub fn draw_visqol_window(
         } else {
             "No ViSQOL data (needs an Opus prerender stream)"
         };
-        d.draw_text(
+        d.label(
             msg,
             x as i32 + 10,
             y as i32 + 10,
@@ -290,19 +283,14 @@ pub fn draw_visqol_window(
                 *bitrate_kbps
             )
         };
-        d.draw_text(&header, x as i32 + 10, y as i32 + 6, 16, Color::WHITE);
+        d.label(&header, x as i32 + 10, y as i32 + 6, 16, Color::WHITE);
 
         let y_of = |score: f32| plot_y + plot_h - ((score.clamp(1.0, 5.0) - 1.0) / 4.0) * plot_h;
         for score in [2.0f32, 3.0, 4.0] {
             let gy = y_of(score) as i32;
-            d.draw_line(
-                plot_x as i32,
-                gy,
-                (plot_x + plot_w) as i32,
-                gy,
-                Color::new(60, 60, 70, 255),
+            d.line_px((plot_x as i32, gy), ((plot_x + plot_w) as i32, gy), Color::new(60, 60, 70, 255),
             );
-            d.draw_text(
+            d.label(
                 &format!("{score:.0}"),
                 x as i32 + 6,
                 gy - 7,
@@ -327,10 +315,10 @@ pub fn draw_visqol_window(
                 let py_score = y_of(worst) as i32;
                 let py_bitrate = bitrate_y(col_bitrate) as i32;
                 if let Some((ox, oy)) = prev_bitrate {
-                    d.draw_line(ox, oy, px, py_bitrate, bitrate_color);
+                    d.line_px((ox, oy), (px, py_bitrate), bitrate_color);
                 }
                 if let Some((ox, oy)) = prev_score {
-                    d.draw_line(ox, oy, px, py_score, score_color);
+                    d.line_px((ox, oy), (px, py_score), score_color);
                 }
                 prev_bitrate = Some((px, py_bitrate));
                 prev_score = Some((px, py_score));
@@ -342,35 +330,25 @@ pub fn draw_visqol_window(
         let legend_h = 18.0;
         let legend_x = (plot_x + plot_w - legend_w - 4.0).max(plot_x + 2.0);
         let legend_y = plot_y + 4.0;
-        d.draw_rectangle(
+        d.fill_px(
             legend_x as i32,
             legend_y as i32,
             legend_w as i32,
             legend_h as i32,
             Color::new(16, 16, 20, 190),
         );
-        d.draw_line(
-            legend_x as i32 + 6,
-            legend_y as i32 + 9,
-            legend_x as i32 + 16,
-            legend_y as i32 + 9,
-            score_color,
+        d.line_px((legend_x as i32 + 6, legend_y as i32 + 9), (legend_x as i32 + 16, legend_y as i32 + 9), score_color,
         );
-        d.draw_text(
+        d.label(
             "ViSQOL",
             legend_x as i32 + 20,
             legend_y as i32 + 3,
             12,
             score_color,
         );
-        d.draw_line(
-            legend_x as i32 + 68,
-            legend_y as i32 + 9,
-            legend_x as i32 + 78,
-            legend_y as i32 + 9,
-            bitrate_color,
+        d.line_px((legend_x as i32 + 68, legend_y as i32 + 9), (legend_x as i32 + 78, legend_y as i32 + 9), bitrate_color,
         );
-        d.draw_text(
+        d.label(
             "Bitrate",
             legend_x as i32 + 82,
             legend_y as i32 + 3,
@@ -387,7 +365,7 @@ pub fn draw_visqol_window(
         bitrate_field,
         Color::new(0, 120, 215, 255),
     );
-    d.draw_rectangle(
+    d.fill_px(
         (track_cx - 2.0) as i32,
         plot_y as i32,
         4,
@@ -395,6 +373,6 @@ pub fn draw_visqol_window(
         Color::new(70, 70, 80, 255),
     );
     let handle_y = bitrate_y(*bitrate_kbps);
-    let handle_rect = Rectangle::new(track_cx - 9.0, handle_y - 5.0, 18.0, 10.0);
-    d.draw_rectangle_rec(handle_rect, bitrate_color);
+    let handle_rect = Rect::new(track_cx - 9.0, handle_y - 5.0, 18.0, 10.0);
+    d.fill_rect(handle_rect, bitrate_color);
 }

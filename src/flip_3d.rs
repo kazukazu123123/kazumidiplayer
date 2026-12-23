@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use raylib::prelude::*;
+use crate::gfx::{Canvas, Color, Filter, Texture, Vec2};
 
 use crate::window_manager::{self, WindowManager};
 
@@ -55,10 +55,6 @@ fn ease_in_out_cubic(t: f32) -> f32 {
     }
 }
 
-fn lerp_vec(a: Vector2, b: Vector2, t: f32) -> Vector2 {
-    Vector2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Closed,
@@ -75,7 +71,7 @@ pub struct Flip3D {
     scroll: f32,
     reveal: f32,
     // Projected card outlines from the last draw, front to back, for mouse picking.
-    hit_quads: Vec<(usize, [Vector2; 4])>,
+    hit_quads: Vec<(usize, [Vec2; 4])>,
 }
 
 impl Flip3D {
@@ -175,7 +171,7 @@ impl Flip3D {
     }
 
     /// Returns the card under `point`, front-most first, as of the last draw.
-    pub fn card_at(&self, point: Vector2) -> Option<usize> {
+    pub fn card_at(&self, point: Vec2) -> Option<usize> {
         self.hit_quads
             .iter()
             .find(|(_, quad)| point_in_quad(point, quad))
@@ -183,7 +179,7 @@ impl Flip3D {
     }
 
     /// Brings the card under `point` to the front and commits it. Returns false on a miss.
-    pub fn click(&mut self, point: Vector2, window_manager: &mut WindowManager) -> bool {
+    pub fn click(&mut self, point: Vec2, window_manager: &mut WindowManager) -> bool {
         let count = self.order.len() as i64;
         match self.card_at(point) {
             Some(index) if self.is_interactive() && count > 0 => {
@@ -239,11 +235,18 @@ impl Flip3D {
         slots
     }
 
+    /// The windows with a card on screen, whose textures need mipmaps.
+    pub fn window_ids(&self) -> &[i32] {
+        &self.order
+    }
+
+    /// Draw the stack. Goes to the screen, which is multisampled and keeps the
+    /// tilted card edges smooth.
     pub fn draw(
         &mut self,
-        d: &mut impl RaylibDraw,
+        d: &mut Canvas,
         window_manager: &WindowManager,
-        content_rts: &HashMap<i32, RenderTexture2D>,
+        content_rts: &HashMap<i32, Texture>,
         content_rt_padding: &HashMap<i32, f32>,
         screen_width: i32,
         screen_height: i32,
@@ -268,8 +271,8 @@ impl Flip3D {
         let card_size = |id: i32| -> Option<(f32, f32, f32)> {
             let rt = content_rts.get(&id)?;
             let padding = *content_rt_padding.get(&id).unwrap_or(&0.0);
-            let w = rt.texture.width as f32;
-            let h = rt.texture.height as f32 - 2.0 * padding;
+            let w = rt.width() as f32;
+            let h = rt.height() as f32 - 2.0 * padding;
             (w > 0.0 && h > 0.0).then_some((w, h, padding))
         };
 
@@ -305,7 +308,7 @@ impl Flip3D {
             };
 
             let bt = window_manager::BORDER_THICKNESS as f32;
-            let desktop_origin = Vector2::new(
+            let desktop_origin = Vec2::new(
                 window.rectangle.left() as f32 - bt,
                 window.rectangle.top() as f32 - bt,
             );
@@ -318,11 +321,11 @@ impl Flip3D {
                 reveal,
             };
 
-            let tex_h = rt.texture.height as f32;
-            let tex_top = 1.0 - padding / tex_h;
+            let tex_h = rt.height() as f32;
+            let tex_top = padding / tex_h;
             let tex_span = card_h / tex_h;
 
-            let mut grid = [[Vector2::zero(); GRID + 1]; GRID + 1];
+            let mut grid = [[Vec2::ZERO; GRID + 1]; GRID + 1];
             for (row, points) in grid.iter_mut().enumerate() {
                 for (col, point) in points.iter_mut().enumerate() {
                     *point =
@@ -337,51 +340,22 @@ impl Flip3D {
             let shade = (255.0 * brightness) as u8;
             let tint = Color::new(shade, shade, shade, (255.0 * opacity) as u8);
             // Cards are drawn shrunk, so sample from mipmaps to keep fine detail
-            // like the piano roll grid from shimmering. The window RTs are
-            // redrawn every frame, so the mipmaps are rebuilt here each time and
-            // the filter goes back to point sampling for the normal composite.
-            let mut texture = rt.texture;
-            // Safety: rlgl FFI; `texture` is a copy of the live GL texture owned by `rt`.
-            unsafe {
-                raylib::ffi::GenTextureMipmaps(&mut texture);
-                raylib::ffi::SetTextureFilter(
-                    texture,
-                    TextureFilter::TEXTURE_FILTER_TRILINEAR as i32,
-                );
-                raylib::ffi::rlSetTexture(texture.id);
-            }
-            d.rl_draw(DrawMode::Quads, |vertices| {
-                vertices.color4ub(tint);
-                for row in 0..GRID {
-                    let v0 = row as f32 / GRID as f32;
-                    let v1 = (row + 1) as f32 / GRID as f32;
-                    for col in 0..GRID {
-                        let u0 = col as f32 / GRID as f32;
-                        let u1 = (col + 1) as f32 / GRID as f32;
-                        let quad = [
-                            (u0, v0, grid[row][col]),
-                            (u0, v1, grid[row + 1][col]),
-                            (u1, v1, grid[row + 1][col + 1]),
-                            (u1, v0, grid[row][col + 1]),
-                        ];
-                        for (u, v, point) in quad {
-                            vertices.texcoord2f(u, tex_top - v * tex_span);
-                            vertices.vertex2f(point.x, point.y);
-                        }
-                    }
+            // like the piano roll grid from shimmering.
+            for row in 0..GRID {
+                let v0 = row as f32 / GRID as f32;
+                let v1 = (row + 1) as f32 / GRID as f32;
+                for col in 0..GRID {
+                    let u0 = col as f32 / GRID as f32;
+                    let u1 = (col + 1) as f32 / GRID as f32;
+                    let corner = |u: f32, v: f32, point| (Vec2::new(u, tex_top + v * tex_span), point);
+                    let quad = [
+                        corner(u0, v0, grid[row][col]),
+                        corner(u0, v1, grid[row + 1][col]),
+                        corner(u1, v1, grid[row + 1][col + 1]),
+                        corner(u1, v0, grid[row][col + 1]),
+                    ];
+                    d.textured_quad(rt, Filter::Trilinear, quad, tint);
                 }
-            });
-            // rlgl batches draws, so flush before the filter changes back or the
-            // card would be drawn with point sampling after all.
-            // Release the texture through rlSetTexture, the batch-aware pair of
-            // the call above. rl_disable_texture unbinds it in GL directly behind
-            // rlgl's back, and the next frame's drawing into this window's RT
-            // then loses its shapes, leaving only the title text.
-            // Safety: as above.
-            unsafe {
-                raylib::ffi::rlSetTexture(0);
-                raylib::ffi::rlDrawRenderBatchActive();
-                raylib::ffi::SetTextureFilter(texture, TextureFilter::TEXTURE_FILTER_POINT as i32);
             }
 
             let corners = [grid[0][0], grid[0][GRID], grid[GRID][GRID], grid[GRID][0]];
@@ -404,11 +378,11 @@ struct Camera {
 impl Camera {
     /// Projects a point in camera space, measured in screen heights, with y up
     /// and the camera looking down negative z.
-    fn project(&self, x: f32, y: f32, z: f32) -> Vector2 {
+    fn project(&self, x: f32, y: f32, z: f32) -> Vec2 {
         let h = self.screen_height;
         let focal = FOCAL * h;
         let distance = (-z).max(0.01);
-        Vector2::new(
+        Vec2::new(
             self.screen_width * 0.5 + focal * x / distance,
             HORIZON * h - focal * y / distance,
         )
@@ -420,22 +394,22 @@ struct Card {
     height: f32,
     scale: f32,
     depth: f32,
-    desktop_origin: Vector2,
+    desktop_origin: Vec2,
     reveal: f32,
 }
 
 impl Card {
     /// Screen position of the card point (u, v), blended from the flat desktop
     /// layout at reveal 0 to the stack at reveal 1.
-    fn point(&self, camera: &Camera, u: f32, v: f32) -> Vector2 {
-        let desktop = Vector2::new(
+    fn point(&self, camera: &Camera, u: f32, v: f32) -> Vec2 {
+        let desktop = Vec2::new(
             self.desktop_origin.x + u * self.width,
             self.desktop_origin.y + v * self.height,
         );
-        lerp_vec(desktop, self.stacked_point(camera, u, v), self.reveal)
+        desktop.lerp(self.stacked_point(camera, u, v), self.reveal)
     }
 
-    fn stacked_point(&self, camera: &Camera, u: f32, v: f32) -> Vector2 {
+    fn stacked_point(&self, camera: &Camera, u: f32, v: f32) -> Vec2 {
         let h = camera.screen_height;
         let depth = self.depth;
 
@@ -456,7 +430,7 @@ impl Card {
 }
 
 // Works for convex quads in either winding.
-fn point_in_quad(point: Vector2, quad: &[Vector2; 4]) -> bool {
+fn point_in_quad(point: Vec2, quad: &[Vec2; 4]) -> bool {
     let mut sign = 0.0f32;
     for i in 0..4 {
         let a = quad[i];
