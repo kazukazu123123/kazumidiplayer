@@ -22,9 +22,10 @@
 //!   the render thread swaps it out without ever taking a lock, and hands the
 //!   window it replaces back to the worker, so it never frees memory either.
 //!
-//! - **Render cost is a function of the screen, not the notes.** Per frame, the
-//!   segments in view are resolved to one colour per key per pixel row
-//!   (128 x height, outlines included), uploaded as one small texture, and drawn
+//! - **Render cost is a function of the screen, not the notes.** Per frame, each
+//!   pixel row of each key looks up the one segment it shows by binary search,
+//!   so zooming out over millions of segments skips the ones no row shows. The
+//!   result (128 x height, outlines included) is one small texture, drawn
 //!   as 384 textured quads in a single batch: each key's column, then its two
 //!   1px side outlines. White keys first, black keys on top, as before.
 
@@ -194,7 +195,7 @@ pub struct DrawStats {
     pub fill_ms: f32,
     /// Uploading the column texture and queueing the 384 quads.
     pub upload_ms: f32,
-    /// Segments looked at this frame.
+    /// Segments shown this frame.
     pub segments: u32,
 }
 
@@ -244,20 +245,137 @@ pub struct PianoRoll {
     texture: Option<Texture>,
     pixels: Vec<u32>,
     row_tick: Vec<u32>,
-    col_owner: Vec<u32>,
-    col_color: Vec<u16>,
-    merged: Vec<Merged>,
+    runs: Vec<Run>,
     /// Packed RGBA (normal, darkened) per palette index, filled on first use.
     palette: Vec<(u32, u32)>,
 }
 
-/// A segment joined back up across slices, as the draw sees it.
-#[derive(Clone, Copy)]
-struct Merged {
-    start: u32,
-    /// `u32::MAX` while the note is still sounding at the scan frontier.
-    end: u32,
+/// Consecutive pixel rows of one key that show the same segment, counted from
+/// the bottom of the view, both ends included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Run {
+    lo: usize,
+    hi: usize,
     color: u16,
+    /// Whether the run's top and bottom rows are outlines. They are not where
+    /// the view's own edge cuts the segment off.
+    edge_top: bool,
+    edge_bottom: bool,
+}
+
+/// The rows of the view and what they may show.
+struct RowGrid<'a> {
+    /// Row b covers ticks [ticks[b], ticks[b + 1]], bottom-up.
+    ticks: &'a [u32],
+    /// Rows from here up lie past the scanned data.
+    rows: usize,
+    current_tick: u32,
+    /// Highest tick with scanned data.
+    data_top: u32,
+}
+
+/// Find what each row of key `k` shows, bottom-up: the last segment that starts
+/// at or before the row's top, if it ends at or after its bottom. `slices`
+/// starts with the one holding the bottom of the view.
+fn resolve_key(slices: &[Arc<Slice>], k: usize, grid: &RowGrid, runs: &mut Vec<Run>) {
+    runs.clear();
+    let view_rows = grid.ticks.len() - 1;
+    // The piece found last, as (slice, index in its key), and the piece its
+    // segment starts with.
+    let mut found: Option<(usize, usize)> = None;
+    let mut head = (0, 0);
+    // The slice being searched, and how many of its pieces start in the rows so
+    // far. Rows only move up, so searches resume from here.
+    let mut slice = 0;
+    let mut started = 0;
+    // The segment of the row below, if it showed one.
+    let mut below = None;
+    for b in 0..grid.rows {
+        let lo = grid.ticks[b].max(grid.current_tick);
+        let hi = grid.ticks[b + 1].min(grid.data_top);
+
+        let previous = found;
+        while slice + 1 < slices.len() && slices[slice + 1].t0 <= hi {
+            let count = slices[slice].key(k).len();
+            if count > 0 {
+                found = Some((slice, count - 1));
+            }
+            slice += 1;
+            started = 0;
+        }
+        if let Some(pieces) = slices.get(slice).map(|s| s.key(k)) {
+            started += starts_until(&pieces[started..], hi);
+            if started > 0 {
+                found = Some((slice, started - 1));
+            }
+        }
+        let Some((s, i)) = found else { continue };
+        if found != previous {
+            head = segment_head(slices, k, (s, i), previous, head);
+        }
+
+        let piece = slices[s].key(k)[i];
+        let open = piece.flags & CONT_ABOVE != 0;
+        if !open && piece.end < lo {
+            below = None;
+            continue;
+        }
+        let edge_top = b + 1 < view_rows
+            || (!open && piece.end <= grid.data_top.min(grid.ticks[view_rows]));
+        match runs.last_mut() {
+            Some(run) if below == Some(head) => {
+                run.hi = b;
+                run.edge_top = edge_top;
+            }
+            _ => {
+                let first = slices[head.0].key(k)[head.1];
+                let starts_in_view =
+                    first.flags & CONT_BELOW == 0 && first.start >= grid.current_tick;
+                runs.push(Run {
+                    lo: b,
+                    hi: b,
+                    color: first.color,
+                    edge_top,
+                    edge_bottom: b > 0 || starts_in_view,
+                });
+            }
+        }
+        below = Some(head);
+    }
+}
+
+/// How many of `segs` start at or before `tick`. Gallops from the front, since
+/// the answer is usually near.
+fn starts_until(segs: &[Seg], tick: u32) -> usize {
+    let mut lo = 0;
+    let mut step = 1;
+    while lo + step <= segs.len() && segs[lo + step - 1].start <= tick {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step - 1).min(segs.len());
+    lo + segs[lo..hi].partition_point(|s| s.start <= tick)
+}
+
+/// The piece that `piece`'s segment starts with, among `slices`. `known` is an
+/// earlier piece whose head is `known_head`, to stop at.
+fn segment_head(
+    slices: &[Arc<Slice>],
+    k: usize,
+    mut piece: (usize, usize),
+    known: Option<(usize, usize)>,
+    known_head: (usize, usize),
+) -> (usize, usize) {
+    while slices[piece.0].key(k)[piece.1].flags & CONT_BELOW != 0 {
+        // Only the first piece of a slice continues one from below.
+        let below = (0..piece.0).rev().find(|&s| !slices[s].key(k).is_empty());
+        let Some(s) = below else { break };
+        piece = (s, slices[s].key(k).len() - 1);
+        if known == Some(piece) {
+            return known_head;
+        }
+    }
+    piece
 }
 
 impl PianoRoll {
@@ -290,9 +408,7 @@ impl PianoRoll {
             texture: None,
             pixels: Vec::new(),
             row_tick: Vec::new(),
-            col_owner: Vec::new(),
-            col_color: Vec::new(),
-            merged: Vec::new(),
+            runs: Vec::new(),
             palette: vec![(0, 0); 65536],
         }
     }
@@ -517,7 +633,6 @@ impl PianoRoll {
             } else {
                 win.frontier.saturating_sub(1)
             };
-            let view_top = self.row_tick[h];
             // Rows that can show anything: lo <= hi after clamping to the
             // playhead and the frontier (the old rasterizer's clamps).
             let mut rows = 0usize;
@@ -530,126 +645,29 @@ impl PianoRoll {
                 rows += 1;
             }
             let first = win.slices.partition_point(|s| s.t1 <= draw_tick);
-            self.col_owner.resize(h, u32::MAX);
-            self.col_color.resize(h, 0);
-
+            let slices = &win.slices[first..];
+            let mut runs = std::mem::take(&mut self.runs);
             for k in 0..128usize {
-                // 1. Join this key's pieces in view back into whole segments.
-                self.merged.clear();
-                let mut pending: Option<(Merged, bool)> = None; // (seg, open above)
-                for slice in &win.slices[first..] {
-                    if slice.t0 > view_top {
-                        break;
-                    }
-                    let segs = slice.key(k);
-                    // Pieces ending below the view are of no interest; ends
-                    // ascend, since segments never overlap.
-                    let from = segs.partition_point(|s| s.end < draw_tick);
-                    for s in &segs[from..] {
-                        if s.start > view_top {
-                            break;
-                        }
-                        stats.segments += 1;
-                        if s.flags & CONT_BELOW != 0 {
-                            match pending.as_mut() {
-                                Some((m, open)) => {
-                                    m.end = s.end;
-                                    *open = s.flags & CONT_ABOVE != 0;
-                                }
-                                // Its start lies below the view.
-                                None => {
-                                    pending = Some((
-                                        Merged {
-                                            start: 0,
-                                            end: s.end,
-                                            color: s.color,
-                                        },
-                                        s.flags & CONT_ABOVE != 0,
-                                    ))
-                                }
-                            }
-                            continue;
-                        }
-                        if let Some((mut m, open)) = pending.take() {
-                            if open {
-                                m.end = u32::MAX;
-                            }
-                            self.merged.push(m);
-                        }
-                        pending = Some((
-                            Merged {
-                                start: s.start,
-                                end: s.end,
-                                color: s.color,
-                            },
-                            s.flags & CONT_ABOVE != 0,
-                        ));
-                    }
-                }
-                if let Some((mut m, open)) = pending.take() {
-                    if open {
-                        m.end = u32::MAX;
-                    }
-                    self.merged.push(m);
-                }
-                if self.merged.is_empty() {
-                    continue;
-                }
-
-                // 2. Resolve rows. A row shows the last segment that starts at
-                //    or before its top and ends at or after its bottom; later
-                //    segments overwrite earlier ones on a shared row. Both
-                //    bounds only move up, so two cursors replace a search.
-                for b in 0..rows {
-                    self.col_owner[b] = u32::MAX;
-                }
-                let mut b_lo = 0usize;
-                let mut b_hi = 0usize;
-                for (i, m) in self.merged.iter().enumerate() {
-                    // First row whose top reaches the segment's start.
-                    while b_lo < rows && self.row_tick[b_lo + 1].min(data_top) < m.start {
-                        b_lo += 1;
-                    }
-                    // One past the last row whose bottom the segment reaches.
-                    if b_hi < b_lo {
-                        b_hi = b_lo;
-                    }
-                    while b_hi < rows && self.row_tick[b_hi].max(current_tick) <= m.end {
-                        b_hi += 1;
-                    }
-                    for b in b_lo..b_hi {
-                        self.col_owner[b] = i as u32;
-                        self.col_color[b] = m.color;
-                    }
-                }
-
-                // 3. Write the column, outlining each run of one segment at its
-                //    top and bottom -- except where the run is cut off by the
-                //    view's own edge rather than ending there.
-                let mut b = 0usize;
-                while b < rows {
-                    let who = self.col_owner[b];
-                    if who == u32::MAX {
-                        b += 1;
-                        continue;
-                    }
-                    let run_lo = b;
-                    while b < rows && self.col_owner[b] == who {
-                        b += 1;
-                    }
-                    let run_hi = b - 1;
-                    let m = self.merged[who as usize];
-                    let (normal, dark) = self.colors(self.col_color[run_lo]);
-                    let edge_top = run_hi + 1 < h || m.end <= data_top.min(view_top);
-                    let edge_bottom = run_lo > 0 || m.start >= current_tick;
-                    for r in run_lo..=run_hi {
-                        let edge = (r == run_hi && edge_top) || (r == run_lo && edge_bottom);
+                let grid = RowGrid {
+                    ticks: &self.row_tick,
+                    rows,
+                    current_tick,
+                    data_top,
+                };
+                resolve_key(slices, k, &grid, &mut runs);
+                stats.segments += runs.len() as u32;
+                for run in &runs {
+                    let (normal, dark) = self.colors(run.color);
+                    for r in run.lo..=run.hi {
+                        let edge =
+                            (r == run.hi && run.edge_top) || (r == run.lo && run.edge_bottom);
                         let y = h - 1 - r;
                         self.pixels[y * 256 + k] = if edge { dark } else { normal };
                         self.pixels[y * 256 + 128 + k] = dark;
                     }
                 }
             }
+            self.runs = runs;
         }
         stats.fill_ms = t_fill.elapsed().as_secs_f32() * 1000.0;
 
@@ -1498,4 +1516,141 @@ fn build_held_checkpoints(data: Arc<MIDIPlayerData>, store: Arc<HeldCheckpointSt
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Small xorshift generator, so failures repeat.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 32) % n as u64) as u32
+        }
+    }
+
+    /// Random slices of key 0, cut the way the scan cuts them.
+    fn random_slices(rng: &mut Rng) -> Vec<Arc<Slice>> {
+        let mut segs: Vec<(u32, u32, u16)> = Vec::new();
+        let mut tick = rng.below(20);
+        let longest = [3, 40, 400][rng.below(3) as usize];
+        for _ in 0..rng.below(120) {
+            let end = tick + 1 + rng.below(longest);
+            segs.push((tick, end, rng.below(5) as u16));
+            tick = end + [0, 0, 1, 30][rng.below(4) as usize];
+        }
+        let mut slices = Vec::new();
+        let mut t0 = 0;
+        while t0 <= tick {
+            let t1 = t0 + 1 + rng.below(150);
+            let mut out = Vec::new();
+            for &(start, end, color) in &segs {
+                // A segment ending right at `t1` is only closed by the next slice.
+                let (below, above) = (start < t0, end >= t1);
+                if start < t1 && (if below { end >= t0 } else { true }) {
+                    out.push(Seg {
+                        start: start.max(t0),
+                        end: end.min(t1),
+                        color,
+                        flags: if below { CONT_BELOW } else { 0 }
+                            | if above { CONT_ABOVE } else { 0 },
+                    });
+                }
+            }
+            let mut offsets = Box::new([out.len() as u32; 129]);
+            offsets[0] = 0;
+            slices.push(Arc::new(Slice {
+                t0,
+                t1,
+                offsets,
+                segs: out,
+            }));
+            t0 = t1;
+        }
+        slices
+    }
+
+    /// The plain way: join every piece up, then paint each segment in order.
+    fn resolve_by_painting(slices: &[Arc<Slice>], grid: &RowGrid) -> Vec<Run> {
+        let mut whole: Vec<(u32, u32, u16)> = Vec::new();
+        for slice in slices {
+            for s in slice.key(0) {
+                let end = if s.flags & CONT_ABOVE != 0 { u32::MAX } else { s.end };
+                match whole.last_mut() {
+                    Some(w) if s.flags & CONT_BELOW != 0 => w.1 = end,
+                    _ if s.flags & CONT_BELOW != 0 => whole.push((0, end, s.color)),
+                    _ => whole.push((s.start, end, s.color)),
+                }
+            }
+        }
+        let mut owner = vec![None; grid.rows];
+        for (i, &(start, end, _)) in whole.iter().enumerate() {
+            for (b, slot) in owner.iter_mut().enumerate() {
+                let lo = grid.ticks[b].max(grid.current_tick);
+                let hi = grid.ticks[b + 1].min(grid.data_top);
+                if start <= hi && end >= lo {
+                    *slot = Some(i);
+                }
+            }
+        }
+        let view_rows = grid.ticks.len() - 1;
+        let top = grid.data_top.min(grid.ticks[view_rows]);
+        let mut runs: Vec<Run> = Vec::new();
+        for b in 0..grid.rows {
+            let Some(i) = owner[b] else { continue };
+            let (start, end, color) = whole[i];
+            let edge_top = b + 1 < view_rows || end <= top;
+            if b > 0 && owner[b - 1] == Some(i) {
+                let run = runs.last_mut().unwrap();
+                run.hi = b;
+                run.edge_top = edge_top;
+            } else {
+                runs.push(Run {
+                    lo: b,
+                    hi: b,
+                    color,
+                    edge_top,
+                    edge_bottom: b > 0 || start >= grid.current_tick,
+                });
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn rows_show_what_painting_every_segment_would() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut runs = Vec::new();
+        let mut shown = 0;
+        for case in 0..20_000 {
+            let slices = random_slices(&mut rng);
+            let frontier = slices.last().unwrap().t1;
+            let widest = [2, 20, 200][rng.below(3) as usize];
+            let row_span = 1 + rng.below(widest);
+            let draw_tick = rng.below(frontier) / row_span * row_span;
+            let current_tick = draw_tick + rng.below(row_span);
+            let view_rows = 1 + rng.below(40);
+            let ticks: Vec<u32> = (0..=view_rows).map(|b| draw_tick + b * row_span).collect();
+            let data_top = if rng.below(2) == 0 { u32::MAX } else { frontier - 1 };
+            let rows = (0..view_rows as usize)
+                .take_while(|&b| ticks[b].max(current_tick) <= ticks[b + 1].min(data_top))
+                .count();
+            let grid = RowGrid {
+                ticks: &ticks,
+                rows,
+                current_tick,
+                data_top,
+            };
+            let first = slices.partition_point(|s| s.t1 <= draw_tick);
+            resolve_key(&slices[first..], 0, &grid, &mut runs);
+            assert_eq!(runs, resolve_by_painting(&slices[first..], &grid), "case {case}");
+            shown += runs.len();
+        }
+        assert!(shown > 20_000, "the cases show too little: {shown}");
+    }
 }
