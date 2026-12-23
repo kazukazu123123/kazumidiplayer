@@ -24,12 +24,17 @@ pub enum RenderOutcome {
 
 pub struct Renderer {
     gfx: Gfx,
+    /// The window image for the next frame, see [`Renderer::render`].
+    next_image: Option<wgpu::SurfaceTexture>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     /// Format the surface is drawn as. Never sRGB, see [`TEXTURE_FORMAT`].
     screen_format: wgpu::TextureFormat,
     multisampled: Option<wgpu::TextureView>,
     vsync: bool,
+    /// How to present when VSync follows the desktop compositor instead of the
+    /// monitor, see [`compositor_present_mode`].
+    compositor_mode: Option<wgpu::PresentMode>,
     needs_configure: bool,
 
     pipelines: Pipelines,
@@ -139,14 +144,16 @@ impl Renderer {
         } else {
             wgpu::CompositeAlphaMode::Auto
         };
+        let compositor_mode = compositor_present_mode(&capabilities);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.0,
             height: size.1,
-            present_mode: present_mode(vsync),
-            desired_maximum_frame_latency: 2,
+            present_mode: present_mode(vsync, compositor_mode),
+            // Every frame queued up is one more the picture lags the input by.
+            desired_maximum_frame_latency: 1,
             alpha_mode,
             view_formats: if screen_format == surface_format {
                 Vec::new()
@@ -175,11 +182,13 @@ impl Renderer {
         let canvas = Canvas::new(gfx.clone());
         let renderer = Self {
             gfx,
+            next_image: None,
             surface,
             config,
             screen_format,
             multisampled: None,
             vsync,
+            compositor_mode,
             needs_configure: true,
             pipelines,
             params_layout,
@@ -209,7 +218,7 @@ impl Renderer {
     pub fn set_vsync(&mut self, vsync: bool) {
         if self.vsync != vsync {
             self.vsync = vsync;
-            self.config.present_mode = present_mode(vsync);
+            self.config.present_mode = present_mode(vsync, self.compositor_mode);
             self.needs_configure = true;
         }
     }
@@ -225,6 +234,8 @@ impl Renderer {
         // A second try, for when the surface only turns out to be stale here.
         for _ in 0..2 {
             if std::mem::take(&mut self.needs_configure) {
+                // The surface cannot change while one of its images is out.
+                self.next_image = None;
                 self.surface.configure(self.gfx.device(), &self.config);
                 self.multisampled = None;
             }
@@ -241,9 +252,16 @@ impl Renderer {
         None
     }
 
-    /// Draw and present what `canvas` recorded.
+    /// Draw and present what `canvas` recorded, then wait until the window can
+    /// take the next frame. Waiting here rather than before drawing lets the
+    /// caller read its input after the wait, so the next frame shows it fresh.
     pub fn render(&mut self, canvas: &Canvas) -> RenderOutcome {
-        let Some(surface_texture) = self.acquire() else {
+        let ready = if self.needs_configure {
+            None
+        } else {
+            self.next_image.take()
+        };
+        let Some(surface_texture) = ready.or_else(|| self.acquire()) else {
             return RenderOutcome::Skipped;
         };
         let screen = surface_texture
@@ -326,15 +344,50 @@ impl Renderer {
         }
         self.gfx.queue().submit([encoder.finish()]);
         self.gfx.queue().present(surface_texture);
+        if self.vsync && self.compositor_mode.is_some() {
+            wait_for_compositor();
+        }
+        self.next_image = self.acquire();
         RenderOutcome::Presented
     }
 }
 
-fn present_mode(vsync: bool) -> wgpu::PresentMode {
+/// The way to hand frames straight to the desktop compositor. On Windows, frames
+/// queued for VSync still have to go through the compositor afterwards, which
+/// took 45 ms from input to screen instead of 30 at 60 Hz. The compositor swaps
+/// whole frames, so a window does not tear without the queue.
+fn compositor_present_mode(
+    capabilities: &wgpu::SurfaceCapabilities,
+) -> Option<wgpu::PresentMode> {
+    if !cfg!(windows) {
+        return None;
+    }
+    [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate]
+        .into_iter()
+        .find(|mode| capabilities.present_modes.contains(mode))
+}
+
+fn present_mode(vsync: bool, compositor_mode: Option<wgpu::PresentMode>) -> wgpu::PresentMode {
     if vsync {
-        wgpu::PresentMode::AutoVsync
+        compositor_mode.unwrap_or(wgpu::PresentMode::AutoVsync)
     } else {
         wgpu::PresentMode::AutoNoVsync
+    }
+}
+
+/// Block until the desktop compositor has picked up what was presented.
+fn wait_for_compositor() {
+    #[cfg(windows)]
+    {
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmFlush() -> i32;
+        }
+        // Safety: takes no arguments and only waits.
+        if unsafe { DwmFlush() } < 0 {
+            // Nothing waited, so do not spin.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
