@@ -17,7 +17,7 @@ kazumidiparser = { version = "0.1.0", path = "vendor/kazumidiparser-rs" }
 rustc-hash = "2"
 rfd = "0.17.2"
 cpal = "0.18.2"
-csynth = { git = "https://git.c30.life/ced/csynth-v2", version = "0.1.0" }
+csynth = { git = "https://git.c30.life/ced/csynth-v2", rev = "207ba5c02f202e36f443da557ec8f89fe9066eec" }
 rayon = "1.12.0"
 rusty-opus = "1.2.0"
 
