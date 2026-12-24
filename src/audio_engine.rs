@@ -14,6 +14,7 @@ pub mod prerender;
 pub mod stream_stats;
 pub mod synths;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -66,6 +67,17 @@ pub struct EngineSettingDef {
     pub default: EngineSettingValue,
 }
 
+/// What an engine is opened with. Unlike an [`EngineSettingDef`], changing
+/// one of these takes opening the engine again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenOptions {
+    /// SoundFonts (SF2 or SFZ) to play instead of the engine's own sound,
+    /// which it plays when there are none. An instrument comes from the first
+    /// that has it. Only engines with [`AudioEngine::PLAYS_SOUNDFONTS`] look
+    /// at them.
+    pub soundfonts: Vec<PathBuf>,
+}
+
 /// One MIDI output backend.
 pub trait AudioEngine: Send + 'static {
     /// Name shown in the settings combo box.
@@ -78,9 +90,13 @@ pub trait AudioEngine: Send + 'static {
     /// [`EngineSettingDef`]). Defaults to none.
     const SETTINGS: &'static [EngineSettingDef] = &[];
 
+    /// Whether the engine plays [`OpenOptions::soundfonts`]. The settings
+    /// UI offers to choose them only then.
+    const PLAYS_SOUNDFONTS: bool = false;
+
     /// Open the engine. Runs on a background thread, so it may block
     /// (e.g. while samples download).
-    fn open() -> Result<Self, String>
+    fn open(options: &OpenOptions) -> Result<Self, String>
     where
         Self: Sized;
 
@@ -147,17 +163,20 @@ pub struct EngineDef {
     label: &'static str,
     render_mode: RenderMode,
     settings: &'static [EngineSettingDef],
-    open: fn() -> Result<SharedEngine, String>,
+    plays_soundfonts: bool,
+    open: OpenFn,
 }
 
 type SharedEngine = Arc<Mutex<dyn ErasedEngine>>;
+type OpenFn = fn(&OpenOptions) -> Result<SharedEngine, String>;
 
 pub const fn register<E: AudioEngine>() -> EngineDef {
     EngineDef {
         label: E::LABEL,
         render_mode: E::RENDER_MODE,
         settings: E::SETTINGS,
-        open: || E::open().map(|e| Arc::new(Mutex::new(e)) as SharedEngine),
+        plays_soundfonts: E::PLAYS_SOUNDFONTS,
+        open: |options| E::open(options).map(|e| Arc::new(Mutex::new(e)) as SharedEngine),
     }
 }
 
@@ -261,8 +280,13 @@ impl EngineSelection {
         ENGINES[self.0].settings
     }
 
-    pub fn start(self) -> Receiver<Result<OutputStream, String>> {
-        OutputStream::open(ENGINES[self.0].open, ENGINES[self.0].render_mode)
+    /// Whether the selected engine plays chosen SoundFonts.
+    pub fn plays_soundfonts(self) -> bool {
+        ENGINES[self.0].plays_soundfonts
+    }
+
+    pub fn start(self, options: OpenOptions) -> Receiver<Result<OutputStream, String>> {
+        OutputStream::open(ENGINES[self.0].open, ENGINES[self.0].render_mode, options)
     }
 }
 
@@ -285,12 +309,13 @@ pub struct OutputStream {
 
 impl OutputStream {
     fn open(
-        open: fn() -> Result<SharedEngine, String>,
+        open: OpenFn,
         mode: RenderMode,
+        options: OpenOptions,
     ) -> Receiver<Result<OutputStream, String>> {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let engine = match open() {
+            let engine = match open(&options) {
                 Ok(engine) => engine,
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -358,7 +383,7 @@ impl OutputStream {
 
     #[cfg(test)]
     pub(crate) fn open_engine<E: AudioEngine>() -> Receiver<Result<OutputStream, String>> {
-        Self::open(register::<E>().open, E::RENDER_MODE)
+        Self::open(register::<E>().open, E::RENDER_MODE, OpenOptions::default())
     }
 
     /// Queue a message without blocking the caller.

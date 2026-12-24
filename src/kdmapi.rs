@@ -190,7 +190,7 @@ mod tests {
     impl AudioEngine for MockEngine {
         const LABEL: &'static str = "mock";
 
-        fn open() -> Result<Self, String> {
+        fn open(_options: &crate::audio_engine::OpenOptions) -> Result<Self, String> {
             MOCK_BINDS
                 .open_stream()
                 .map(Self)

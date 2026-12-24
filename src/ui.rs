@@ -11,7 +11,7 @@ pub use editor::draw_text_editor_overlay;
 pub use loading::{
     draw_audio_banner, draw_loading_overlay, draw_parse_toast, draw_player_crashed_overlay,
 };
-pub use settings::draw_settings_overlay;
+pub use settings::{SoundfontAction, draw_settings_overlay};
 pub use stats::draw_stats_overlay;
 pub use tooltip::draw_pending_tooltip;
 #[cfg(debug_assertions)]

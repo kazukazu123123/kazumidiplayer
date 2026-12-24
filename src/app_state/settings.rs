@@ -38,6 +38,9 @@ pub struct Settings {
     pub midi_ev_mode: usize,
     /// Index into `AudioEngine::ALL`.
     pub audio_engine: usize,
+    /// SoundFonts (SF2 or SFZ) for the engines that play them, the first
+    /// that has an instrument playing it; empty is the engine's own sound.
+    pub soundfonts: Vec<std::path::PathBuf>,
     /// Longest prerendered audio buffer, in seconds.
     pub audio_buffer_secs: u32,
     /// Opus bitrate of the prerender buffer, in kbps.
@@ -74,6 +77,7 @@ impl Settings {
             midi_ev_buffer_size: crate::player::DEFAULT_MIDI_EV_BUFFER_SIZE,
             midi_ev_mode: 0,
             audio_engine: 0,
+            soundfonts: Vec::new(),
             audio_buffer_secs: crate::audio_engine::prerender::DEFAULT_MAX_BUFFER_SECS,
             opus_bitrate_kbps: 256,
             #[cfg(debug_assertions)]

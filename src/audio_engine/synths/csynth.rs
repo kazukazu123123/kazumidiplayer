@@ -6,7 +6,8 @@ use crate::audio_engine::stream_stats::StreamStats;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use csynth::limiter::Limiter;
-use csynth::{PianoProcessor, QUANTUM};
+use csynth::{Font, PianoProcessor, QUANTUM};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -29,6 +30,35 @@ pub const VOICE_LIMIT_SETTING: crate::audio_engine::EngineSettingDef =
         },
         default: crate::audio_engine::EngineSettingValue::U32(csynth::DEFAULT_VOICES as u32),
     };
+
+/// The synth at `rate`, playing `soundfonts` (SF2 or SFZ, the first that has
+/// an instrument plays it) or, without any, the MPP piano samples, which are
+/// downloaded when there is no copy yet.
+fn load_piano(rate: u32, soundfonts: &[PathBuf]) -> Result<PianoProcessor, String> {
+    if !soundfonts.is_empty() {
+        let fonts = soundfonts
+            .iter()
+            .map(|path| load_font(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(PianoProcessor::with_fonts(fonts, rate));
+    }
+    let bundle = csynth::find_bundle(
+        SAMPLE_SERVER,
+        csynth::cache_path(CACHE_APP_NAME).as_deref(),
+        &|status| eprintln!("[CSynth] {status}"),
+    )?;
+    let samples = csynth::decode_bundle(&bundle, rate, &|_, _| {})?;
+    Ok(PianoProcessor::new(samples, rate))
+}
+
+fn load_font(path: &Path) -> Result<Font, String> {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    // The parser may panic on a damaged file. Unwinding would end the thread
+    // that opens the engine without a word to the user.
+    std::panic::catch_unwind(|| Font::load(path))
+        .unwrap_or_else(|_| Err("damaged file".to_string()))
+        .map_err(|e| format!("Failed to load {name}: {e}"))
+}
 
 /// A message from the stream handle to the audio callback.
 enum StreamMsg {
@@ -313,13 +343,13 @@ pub struct CSynthStream {
 }
 
 impl CSynthStream {
-    /// Load the samples and open the default output on a background thread.
-    /// The result arrives on the returned receiver.
-    pub fn spawn() -> Receiver<Result<CSynthStream, String>> {
+    /// Load `soundfonts` (or the piano samples) and open the default output on
+    /// a background thread. The result arrives on the returned receiver.
+    pub fn spawn(soundfonts: Vec<PathBuf>) -> Receiver<Result<CSynthStream, String>> {
         let (tx_result, rx_result) = mpsc::channel();
         thread::spawn(move || {
             let (tx_shutdown, rx_shutdown) = mpsc::channel::<()>();
-            let stream = match open(tx_shutdown) {
+            let stream = match open(tx_shutdown, &soundfonts) {
                 Ok((stream, handle)) => {
                     if tx_result.send(Ok(handle)).is_err() {
                         return;
@@ -359,7 +389,10 @@ impl CSynthStream {
     }
 }
 
-fn open(shutdown: Sender<()>) -> Result<(cpal::Stream, CSynthStream), String> {
+fn open(
+    shutdown: Sender<()>,
+    soundfonts: &[PathBuf],
+) -> Result<(cpal::Stream, CSynthStream), String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -371,18 +404,11 @@ fn open(shutdown: Sender<()>) -> Result<(cpal::Stream, CSynthStream), String> {
     let format = supported.sample_format();
     let config = supported.config();
 
-    let bundle = csynth::find_bundle(
-        SAMPLE_SERVER,
-        csynth::cache_path(CACHE_APP_NAME).as_deref(),
-        &|status| eprintln!("[CSynth] {status}"),
-    )?;
-    let samples = csynth::decode_bundle(&bundle, rate, &|_, _| {})?;
-    drop(bundle);
-
+    let piano = load_piano(rate, soundfonts)?;
     let (tx, rx) = mpsc::channel();
     let stats = Arc::new(StreamStats::default());
     let renderer = Renderer {
-        piano: PianoProcessor::new(samples, rate),
+        piano,
         midi: MidiState::default(),
         limiter: csynth::output_limiter(rate),
         rx,
@@ -425,22 +451,16 @@ pub struct CSynthPrerender {
 }
 
 impl CSynthPrerender {
-    /// Load the samples at the default output's rate.
-    pub fn load() -> Result<Self, String> {
+    /// Load `soundfonts` (or the piano samples) at the default output's rate.
+    pub fn load(soundfonts: &[PathBuf]) -> Result<Self, String> {
         let rate = cpal::default_host()
             .default_output_device()
             .ok_or("No audio output device found")?
             .default_output_config()
             .map_err(|e| format!("No usable output format: {e}"))?
             .sample_rate();
-        let bundle = csynth::find_bundle(
-            SAMPLE_SERVER,
-            csynth::cache_path(CACHE_APP_NAME).as_deref(),
-            &|status| eprintln!("[CSynth] {status}"),
-        )?;
-        let samples = csynth::decode_bundle(&bundle, rate, &|_, _| {})?;
         Ok(Self {
-            piano: PianoProcessor::new(samples, rate),
+            piano: load_piano(rate, soundfonts)?,
             midi: MidiState::default(),
             limiter: csynth::output_limiter(rate),
             limiter_bypassed: false,
@@ -675,6 +695,96 @@ mod tests {
     /// Note-ons for `count` different keys.
     fn chord(count: u32) -> impl Iterator<Item = u32> {
         (0..count).map(|i| 0x90 | (30 + i) << 8 | 100 << 16)
+    }
+
+    /// A directory for one test's files, removed when dropped.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("kazumidiplayer_{name}_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An SFZ instrument `name` in `dir`: a square wave of `level`.
+    fn write_sfz(dir: &TestDir, name: &str, level: i16) -> PathBuf {
+        let samples: Vec<u8> = (0..96_000)
+            .flat_map(|i| (if i / 50 % 2 == 0 { level } else { -level }).to_le_bytes())
+            .collect();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        for v in [1u16, 1] {
+            wav.extend(v.to_le_bytes());
+        }
+        for v in [48_000u32, 96_000] {
+            wav.extend(v.to_le_bytes());
+        }
+        for v in [2u16, 16] {
+            wav.extend(v.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        std::fs::write(dir.0.join(format!("{name}.wav")), wav).unwrap();
+        let sfz = dir.0.join(format!("{name}.sfz"));
+        let region = format!("<region> sample={name}.wav lokey=0 hikey=127 pitch_keycenter=60\n");
+        std::fs::write(&sfz, region).unwrap();
+        sfz
+    }
+
+    #[test]
+    fn the_first_soundfont_with_an_instrument_plays_it() {
+        let dir = TestDir::new("sfz_order");
+        let tone = write_sfz(&dir, "tone", 12_000);
+        let silence = write_sfz(&dir, "silence", 0);
+        let peak = |soundfonts: &[PathBuf]| {
+            let mut engine = test_engine();
+            engine.piano = load_piano(48_000, soundfonts).unwrap();
+            engine.send(on(0));
+            render_quanta(&mut engine, 8)
+        };
+        assert!(peak(&[tone.clone(), silence.clone()]) > 0.01);
+        assert_eq!(peak(&[silence, tone]), 0.0);
+    }
+
+    #[test]
+    fn plays_a_soundfont_with_keys_separate_per_channel() {
+        let dir = TestDir::new("sfz");
+        let sfz = write_sfz(&dir, "tone", 12_000);
+        let mut engine = test_engine();
+        engine.piano = load_piano(48_000, &[sfz]).unwrap();
+        assert!(engine.piano.plays_fonts());
+        engine.send(on(0));
+        engine.send(on(1));
+        assert!(render_quanta(&mut engine, 8) > 0.01);
+        assert_eq!(engine.polyphony(), 2);
+        engine.send(off(0));
+        render_quanta(&mut engine, 120);
+        assert_eq!(engine.polyphony(), 1);
+    }
+
+    #[test]
+    fn an_unusable_soundfont_is_an_error_naming_the_file() {
+        let dir = TestDir::new("bad_sf2");
+        let bad = dir.0.join("bad.sf2");
+        std::fs::write(&bad, b"not a soundfont").unwrap();
+        let good = write_sfz(&dir, "good", 12_000);
+        for path in [bad, dir.0.join("missing.sf2")] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let error = load_piano(48_000, &[good.clone(), path]).err().unwrap();
+            assert!(error.contains(&name), "{error}");
+        }
     }
 
     #[test]

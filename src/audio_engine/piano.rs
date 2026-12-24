@@ -1,11 +1,11 @@
 use super::synths::piano::{PianoPrerender, PianoStream, THREADS_SETTING, VOICE_LIMIT_SETTING};
-use super::{AudioEngine, EngineSettingDef, EngineSettingValue, RenderMode};
+use super::{AudioEngine, EngineSettingDef, EngineSettingValue, OpenOptions, RenderMode};
 
 impl AudioEngine for PianoPrerender {
     const LABEL: &'static str = "Piano (Prerender)";
     const RENDER_MODE: RenderMode = RenderMode::Prerender;
 
-    fn open() -> Result<Self, String> {
+    fn open(_options: &OpenOptions) -> Result<Self, String> {
         PianoPrerender::open()
     }
 
@@ -51,7 +51,7 @@ impl AudioEngine for PianoPrerender {
 impl AudioEngine for PianoStream {
     const LABEL: &'static str = "Piano";
 
-    fn open() -> Result<Self, String> {
+    fn open(_options: &OpenOptions) -> Result<Self, String> {
         PianoStream::spawn()
             .recv()
             .map_err(|_| "Piano output thread ended".to_string())?

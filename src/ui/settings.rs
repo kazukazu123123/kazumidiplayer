@@ -9,6 +9,35 @@ use crate::gfx::{Canvas, Color, Rect, Vec2, View, label_width};
 use crate::input::{Input, KeyCode};
 use super::tooltip::{queue_tooltip, settings_tooltip_ready, wrap_text};
 
+/// What was clicked in the SoundFont list; the caller carries it out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SoundfontAction {
+    /// Ask for files to add at the end.
+    Add,
+    /// Drop them all: back to the engine's own sound.
+    Clear,
+    /// Drop the one at this index.
+    Remove(usize),
+    /// Swap the one at this index with the one before it.
+    MoveUp(usize),
+    /// Swap the one at this index with the one after it.
+    MoveDown(usize),
+}
+
+/// `text`, its end cut off with dots where it is wider than `max_width`.
+fn fit_label(text: &str, size: i32, max_width: i32) -> String {
+    if label_width(text, size) <= max_width {
+        return text.to_string();
+    }
+    let mut kept = text.to_string();
+    loop {
+        let shown = format!("{kept}...");
+        if label_width(&shown, size) <= max_width || kept.pop().is_none() {
+            return shown;
+        }
+    }
+}
+
 pub fn draw_settings_overlay(
     d: &mut Canvas,
     input: &Input,
@@ -86,6 +115,11 @@ pub fn draw_settings_overlay(
     vsync_animation: f32,
     engine_settings: &mut std::collections::HashMap<String, crate::audio_engine::EngineSettingValue>,
     engine_setting_sliders: &mut std::collections::HashMap<String, NumericSliderState>,
+    soundfonts: &[std::path::PathBuf],
+    // An engine is being opened in the background.
+    engine_loading: bool,
+    // Set when a button of the SoundFont list is clicked.
+    soundfont_action: &mut Option<SoundfontAction>,
 ) -> bool {
     // Text-entry input. Editing keys repeat while held.
     let numeric_typed = input.typed().to_vec();
@@ -474,7 +508,7 @@ pub fn draw_settings_overlay(
 
             // Audio engine selector
             let y = layout.next(52.0);
-            tips.push((Rect::new(column_x, sy(y), column_width, 52.0), "What makes the sound. KDMAPI sends notes to OmniMIDI as they play. CSynth plays a piano sample set. Prerender engines render ahead into a buffer: smoother on heavy files, but changes take a moment to be heard."));
+            tips.push((Rect::new(column_x, sy(y), column_width, 52.0), "What makes the sound. KDMAPI sends notes to OmniMIDI as they play. CSynth plays a piano sample set or SoundFonts. Prerender engines render ahead into a buffer: smoother on heavy files, but changes take a moment to be heard."));
             if is_visible(sy(y), 52.0) {
                 let combo_rect = Rect::new(column_x, sy(y), column_width, 52.0);
                 audio_engine_combo_rect = Some(combo_rect);
@@ -616,6 +650,100 @@ pub fn draw_settings_overlay(
                         Some(mouse_world_pos),
                     ) {
                         *visqol_window_enabled = !*visqol_window_enabled;
+                    }
+                }
+            }
+
+            // SoundFonts of the engines that play them.
+            if crate::audio_engine::EngineSelection::from_index(*audio_engine).plays_soundfonts() {
+                const TIP: &str = "The instruments to play with: SF2 or SFZ files. Each instrument comes from the first file in the list that has it, so put the ones you prefer on top. Without any, CSynth plays every channel as the MPP piano. SoundFonts often use several voices per note, so they may need a higher Voice Limit.";
+                const ROW: f32 = 28.0;
+                const GAP: f32 = 5.0;
+                const SMALL_BUTTON: f32 = 34.0;
+                let alpha = (255.0 * eased_t) as u8;
+                // Every change loads the whole list again. One load at a time:
+                // several lists of large files at once could fill the memory.
+                let editable = !(engine_loading && !soundfonts.is_empty());
+
+                let y = layout.next(16.0);
+                tips.push((Rect::new(column_x, sy(y), column_width, 16.0), TIP));
+                if is_visible(sy(y), 16.0) {
+                    d_scissor.label("SoundFonts", column_x as i32, sy(y) as i32, 16, text_color);
+                }
+
+                for index in 0..soundfonts.len().max(1) {
+                    let y = layout.next(ROW);
+                    let top = sy(y);
+                    tips.push((Rect::new(column_x, top, column_width, ROW), TIP));
+                    if !is_visible(top, ROW) {
+                        continue;
+                    }
+                    let (name, name_width) = match soundfonts.get(index) {
+                        Some(path) => (
+                            path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(),
+                            column_width - 3.0 * (SMALL_BUTTON + GAP),
+                        ),
+                        None => ("MPP Piano".into(), column_width),
+                    };
+                    let name_rect = Rect::new(column_x, top, name_width, ROW);
+                    d_scissor.fill_rect(name_rect, Color::new(30, 30, 30, alpha));
+                    d_scissor.stroke_rect(name_rect, 1.0, Color::new(100, 100, 100, alpha));
+                    d_scissor.label(
+                        &fit_label(&name, 16, name_width as i32 - 14),
+                        name_rect.x as i32 + 7,
+                        name_rect.y as i32 + 6,
+                        16,
+                        text_color,
+                    );
+                    if soundfonts.is_empty() {
+                        continue;
+                    }
+                    let last = soundfonts.len() - 1;
+                    let mut button_x = column_x + name_width + GAP;
+                    for (text, enabled, action) in [
+                        ("^", index > 0, SoundfontAction::MoveUp(index)),
+                        ("v", index < last, SoundfontAction::MoveDown(index)),
+                        ("x", true, SoundfontAction::Remove(index)),
+                    ] {
+                        let rect = Rect::new(button_x, top, SMALL_BUTTON, ROW);
+                        button_x += SMALL_BUTTON + GAP;
+                        if draw_button(
+                            &mut d_scissor,
+                            rect,
+                            text,
+                            16,
+                            enabled && editable,
+                            eased_t,
+                            click_pos,
+                            Some(mouse_world_pos),
+                        ) {
+                            *soundfont_action = Some(action);
+                        }
+                    }
+                }
+
+                let y = layout.next(ROW);
+                let top = sy(y);
+                tips.push((Rect::new(column_x, top, column_width, ROW), TIP));
+                if is_visible(top, ROW) {
+                    let add_rect = Rect::new(column_x, top, 76.0, ROW);
+                    let clear_rect = Rect::new(add_rect.x + add_rect.width + GAP, top, 76.0, ROW);
+                    for (rect, text, enabled, action) in [
+                        (add_rect, "Add...", true, SoundfontAction::Add),
+                        (clear_rect, "Clear", !soundfonts.is_empty(), SoundfontAction::Clear),
+                    ] {
+                        if draw_button(
+                            &mut d_scissor,
+                            rect,
+                            text,
+                            16,
+                            enabled && editable,
+                            eased_t,
+                            click_pos,
+                            Some(mouse_world_pos),
+                        ) {
+                            *soundfont_action = Some(action);
+                        }
                     }
                 }
             }

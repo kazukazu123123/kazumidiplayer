@@ -4,10 +4,11 @@
 //! forwards whatever changed.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use crate::app_state::AppState;
-use crate::audio_engine::{EngineSelection, EngineSettingValue, OutputStream};
+use crate::audio_engine::{EngineSelection, EngineSettingValue, OpenOptions, OutputStream};
 use crate::player::PlayerHandle;
 
 /// The settings as they were when the settings overlay opened this
@@ -45,6 +46,38 @@ impl PrevSettings {
     }
 }
 
+/// An engine being opened in the background, until its output arrives.
+pub type PendingAudioEngine = Option<(EngineSelection, Receiver<Result<OutputStream, String>>)>;
+
+/// Open the selected engine with the selected SoundFonts. The current output
+/// keeps playing until the new one is ready; an earlier load still pending
+/// is dropped.
+pub fn load_audio_engine(app_state: &mut AppState, pending: &mut PendingAudioEngine) {
+    let selected = EngineSelection::from_index(app_state.settings.audio_engine);
+    let options = OpenOptions {
+        soundfonts: app_state.settings.soundfonts.clone(),
+    };
+    *pending = Some((selected, selected.start(options)));
+    app_state.ui.audio_banner = Some((format!("Loading {}...", selected.label()), false));
+    app_state.ui.audio_banner_timer = 0.0;
+}
+
+/// Choose the SoundFonts, or none for the engine's own sound. An engine that
+/// does not play them is left alone; the choice waits for one that does.
+pub fn set_soundfonts(
+    app_state: &mut AppState,
+    soundfonts: Vec<PathBuf>,
+    pending: &mut PendingAudioEngine,
+) {
+    if app_state.settings.soundfonts == soundfonts {
+        return;
+    }
+    app_state.settings.soundfonts = soundfonts;
+    if EngineSelection::from_index(app_state.settings.audio_engine).plays_soundfonts() {
+        load_audio_engine(app_state, pending);
+    }
+}
+
 /// Diff the (possibly just-edited) settings against the snapshot and
 /// forward every change to the player. An engine
 /// switch starts loading the new output into `pending_audio_engine`;
@@ -53,7 +86,7 @@ pub fn apply_settings_changes(
     app_state: &mut AppState,
     prev: &PrevSettings,
     engine: &PlayerHandle,
-    pending_audio_engine: &mut Option<(EngineSelection, Receiver<Result<OutputStream, String>>)>,
+    pending_audio_engine: &mut PendingAudioEngine,
 ) {
     if app_state.settings.pitch_bend_override_enabled != prev.pitch_bend_override_enabled {
         engine.set_pitch_bend_override(app_state.settings.pitch_bend_override_enabled);
@@ -89,13 +122,6 @@ pub fn apply_settings_changes(
         engine.set_parse_threads(app_state.settings.parse_threads);
     }
     if app_state.settings.audio_engine != prev.audio_engine {
-        let selected =
-            EngineSelection::from_index(app_state.settings.audio_engine);
-        // Replacing a pending load drops it; the current output keeps
-        // playing until the new one is ready.
-        *pending_audio_engine = Some((selected, selected.start()));
-        app_state.ui.audio_banner =
-            Some((format!("Loading {}...", selected.label()), false));
-        app_state.ui.audio_banner_timer = 0.0;
+        load_audio_engine(app_state, pending_audio_engine);
     }
 }

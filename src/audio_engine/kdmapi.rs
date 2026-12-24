@@ -1,10 +1,10 @@
-use super::AudioEngine;
+use super::{AudioEngine, OpenOptions};
 use crate::kdmapi::{KDMAPIStream, get_kdmapi};
 
 impl AudioEngine for KDMAPIStream {
     const LABEL: &'static str = "KDMAPI (OmniMIDI)";
 
-    fn open() -> Result<Self, String> {
+    fn open(_options: &OpenOptions) -> Result<Self, String> {
         get_kdmapi()
             .filter(|k| k.is_kdmapi_available())
             .ok_or_else(|| "KDMAPI (OmniMIDI) not found".to_string())?

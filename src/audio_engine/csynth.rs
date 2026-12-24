@@ -1,12 +1,13 @@
 use super::synths::csynth::{CSynthStream, VOICE_LIMIT_SETTING};
-use super::{AudioEngine, EngineSettingDef, EngineSettingValue};
+use super::{AudioEngine, EngineSettingDef, EngineSettingValue, OpenOptions};
 
 impl AudioEngine for CSynthStream {
-    const LABEL: &'static str = "CSynth (MPP Piano)";
+    const LABEL: &'static str = "CSynth";
+    const PLAYS_SOUNDFONTS: bool = true;
 
-    /// Loads the samples, possibly downloading them first.
-    fn open() -> Result<Self, String> {
-        CSynthStream::spawn()
+    /// Loads the SoundFonts, or the piano samples, possibly downloading them first.
+    fn open(options: &OpenOptions) -> Result<Self, String> {
+        CSynthStream::spawn(options.soundfonts.clone())
             .recv()
             .map_err(|_| "CSynth output thread ended".to_string())?
     }
@@ -45,11 +46,12 @@ use super::synths::csynth::CSynthPrerender;
 const _: () = assert!(CHUNK_FRAMES % csynth::QUANTUM == 0);
 
 impl AudioEngine for CSynthPrerender {
-    const LABEL: &'static str = "CSynth (MPP Piano, Prerender)";
+    const LABEL: &'static str = "CSynth (Prerender)";
     const RENDER_MODE: RenderMode = RenderMode::Prerender;
+    const PLAYS_SOUNDFONTS: bool = true;
 
-    fn open() -> Result<Self, String> {
-        CSynthPrerender::load()
+    fn open(options: &OpenOptions) -> Result<Self, String> {
+        CSynthPrerender::load(&options.soundfonts)
     }
 
     fn send_midi_event(&mut self, data: u32) -> u32 {

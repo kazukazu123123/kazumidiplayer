@@ -213,21 +213,40 @@ impl ApplicationHandler for Launcher {
     }
 }
 
-type PendingAudioEngine = Option<(
-    audio_engine::EngineSelection,
-    mpsc::Receiver<Result<audio_engine::OutputStream, String>>,
-)>;
+/// A file dialog over `window`. Pass what it is shown with to [`answer_of`].
+fn file_dialog_for(window: &Window, filter: &str, extensions: &[&str]) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_parent(window)
+        .add_filter(filter, extensions)
+}
+
+/// The answer to a shown dialog, without waiting for it here, so playback
+/// stays on screen meanwhile. `None` arrives when it is cancelled.
+fn answer_of<F: 'static, T: Send + 'static>(
+    dialog: impl Future<Output = Option<F>> + Send + 'static,
+    convert: fn(F) -> T,
+) -> mpsc::Receiver<Option<T>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        tx.send(pollster::block_on(dialog).map(convert)).ok();
+    });
+    rx
+}
 
 /// Everything that lives as long as the window. The fields drop in order, so
 /// the window goes last, after everything that draws to it.
 struct App {
     piano_roll_worker: piano_roll::PianoRoll,
-    pending_audio_engine: PendingAudioEngine,
+    pending_audio_engine: settings_sync::PendingAudioEngine,
+    /// The SoundFonts that last loaded, to go back to when others do not.
+    loaded_soundfonts: Vec<PathBuf>,
     engine: PlayerHandle,
     tx_commands_to_player: mpsc::Sender<PlayerCommand>,
     rx_feedback_from_player: mpsc::Receiver<PlayerFeedback>,
     /// The open file dialog, until it answers.
     file_dialog: Option<mpsc::Receiver<Option<PathBuf>>>,
+    /// The same for adding SoundFonts.
+    soundfont_dialog: Option<mpsc::Receiver<Option<Vec<PathBuf>>>>,
     app_state: AppState,
 
     window_manager: WindowManager,
@@ -343,7 +362,7 @@ impl App {
         // The output arrives asynchronously (an engine may take a while to open);
         // until then the player runs silent.
         let startup_audio_engine = audio_engine::EngineSelection::from_index(app_state.settings.audio_engine);
-        let pending_audio_engine = Some((startup_audio_engine, startup_audio_engine.start()));
+        let pending_audio_engine = Some((startup_audio_engine, startup_audio_engine.start(Default::default())));
         let engine = PlayerHandle::spawn(rx_commands_from_main, tx_feedback_to_main, None);
         engine.set_audio_buffer_secs(app_state.settings.audio_buffer_secs);
 
@@ -359,10 +378,12 @@ impl App {
             // files and lookahead are handled inside `update`.
             piano_roll_worker: piano_roll::PianoRoll::new(),
             pending_audio_engine,
+            loaded_soundfonts: Vec::new(),
             engine,
             tx_commands_to_player,
             rx_feedback_from_player,
             file_dialog: None,
+            soundfont_dialog: None,
 
             window_manager,
             piano_roll_window_handle,
@@ -431,10 +452,12 @@ impl App {
         let &mut Self {
             ref mut piano_roll_worker,
             ref mut pending_audio_engine,
+            ref mut loaded_soundfonts,
             ref engine,
             ref tx_commands_to_player,
             ref rx_feedback_from_player,
             ref mut file_dialog,
+            ref mut soundfont_dialog,
             ref mut app_state,
             ref mut window_manager,
             piano_roll_window_handle,
@@ -502,10 +525,30 @@ impl App {
             }
         }
 
+        if let Some(rx) = soundfont_dialog {
+            match rx.try_recv() {
+                Ok(added) => {
+                    *soundfont_dialog = None;
+                    let mut soundfonts = app_state.settings.soundfonts.clone();
+                    for path in added.unwrap_or_default() {
+                        if !soundfonts.contains(&path) {
+                            soundfonts.push(path);
+                        }
+                    }
+                    settings_sync::set_soundfonts(app_state, soundfonts, pending_audio_engine);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => *soundfont_dialog = None,
+            }
+        }
+
         if let Some((audio_engine, rx)) = &*pending_audio_engine {
             match rx.try_recv() {
                 Ok(Ok(stream)) => {
                     engine.set_output(Some(stream));
+                    if audio_engine.plays_soundfonts() {
+                        *loaded_soundfonts = app_state.settings.soundfonts.clone();
+                    }
                     if app_state.ui.audio_banner.is_some() {
                         app_state.ui.audio_banner =
                             Some((format!("{} ready", audio_engine.label()), false));
@@ -518,6 +561,9 @@ impl App {
                         "[WARN] {}: {e}. Audio output unchanged.",
                         audio_engine.label()
                     );
+                    if audio_engine.plays_soundfonts() {
+                        app_state.settings.soundfonts = loaded_soundfonts.clone();
+                    }
                     app_state.ui.audio_banner = Some((format!("{}: {e}", audio_engine.label()), true));
                     app_state.ui.audio_banner_timer = 0.0;
                     *pending_audio_engine = None;
@@ -1088,17 +1134,8 @@ impl App {
             && !flip_3d.is_active()
         {
             if file_dialog.is_none() {
-                // Shown without waiting for it, so playback stays on screen meanwhile.
-                let dialog = rfd::AsyncFileDialog::new()
-                    .set_parent(&**window)
-                    .add_filter("MIDI Files", &["mid", "midi", "kar"])
-                    .pick_file();
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let file = pollster::block_on(dialog);
-                    tx.send(file.map(|file| file.path().to_path_buf())).ok();
-                });
-                *file_dialog = Some(rx);
+                let dialog = file_dialog_for(window, "MIDI Files", &["mid", "midi", "kar"]);
+                *file_dialog = Some(answer_of(dialog.pick_file(), |f| f.path().to_path_buf()));
             }
         }
 
@@ -1918,6 +1955,7 @@ impl App {
 
         // Snapshot the settings before the overlay can edit them; any
         // changes are forwarded to the player after the draw below.
+        let mut soundfont_action = None;
         let prev_settings = (app_state.ui.overlay_manager.current_kind()
             == Some(app_state::AppOverlay::Settings))
         .then(|| settings_sync::PrevSettings::snapshot(app_state));
@@ -2002,6 +2040,9 @@ impl App {
                             app_state.ui.vsync_animation,
                             &mut app_state.settings.engine_settings,
                             &mut app_state.ui.engine_setting_sliders,
+                            &app_state.settings.soundfonts,
+                            pending_audio_engine.is_some(),
+                            &mut soundfont_action,
                         ) {
                             close_requested = true;
                         }
@@ -2066,6 +2107,27 @@ impl App {
                 engine,
                 pending_audio_engine,
             );
+        }
+
+        if let Some(action) = soundfont_action {
+            let mut soundfonts = app_state.settings.soundfonts.clone();
+            match action {
+                ui::SoundfontAction::Add => {
+                    if soundfont_dialog.is_none() {
+                        let dialog = file_dialog_for(window, "SoundFonts", &["sf2", "sfz"]);
+                        *soundfont_dialog = Some(answer_of(dialog.pick_files(), |files| {
+                            files.iter().map(|f| f.path().to_path_buf()).collect()
+                        }));
+                    }
+                }
+                ui::SoundfontAction::Clear => soundfonts.clear(),
+                ui::SoundfontAction::Remove(index) => {
+                    soundfonts.remove(index);
+                }
+                ui::SoundfontAction::MoveUp(index) => soundfonts.swap(index - 1, index),
+                ui::SoundfontAction::MoveDown(index) => soundfonts.swap(index, index + 1),
+            }
+            settings_sync::set_soundfonts(app_state, soundfonts, pending_audio_engine);
         }
 
         // Drawn outside the overlay manager: it outlives the overlay's fade-out and must
