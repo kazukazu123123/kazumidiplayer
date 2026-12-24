@@ -1,5 +1,5 @@
-use super::AudioEngine;
-use super::synths::csynth::CSynthStream;
+use super::synths::csynth::{CSynthStream, VOICE_LIMIT_SETTING};
+use super::{AudioEngine, EngineSettingDef, EngineSettingValue};
 
 impl AudioEngine for CSynthStream {
     const LABEL: &'static str = "CSynth (MPP Piano)";
@@ -25,6 +25,16 @@ impl AudioEngine for CSynthStream {
 
     fn render_load(&self) -> Option<f32> {
         Some(CSynthStream::render_load(self))
+    }
+
+    const SETTINGS: &'static [EngineSettingDef] = &[VOICE_LIMIT_SETTING];
+
+    fn set_setting(&mut self, key: &str, value: EngineSettingValue) {
+        if key == VOICE_LIMIT_SETTING.key
+            && let EngineSettingValue::U32(limit) = value
+        {
+            CSynthStream::set_voice_limit(self, limit);
+        }
     }
 }
 
@@ -67,5 +77,15 @@ impl AudioEngine for CSynthPrerender {
 
     fn set_limiter_bypassed(&mut self, bypassed: bool) {
         CSynthPrerender::set_limiter_bypassed(self, bypassed);
+    }
+
+    const SETTINGS: &'static [EngineSettingDef] = &[VOICE_LIMIT_SETTING];
+
+    fn set_setting(&mut self, key: &str, value: EngineSettingValue) {
+        if key == VOICE_LIMIT_SETTING.key
+            && let EngineSettingValue::U32(limit) = value
+        {
+            CSynthPrerender::set_voice_limit(self, limit);
+        }
     }
 }

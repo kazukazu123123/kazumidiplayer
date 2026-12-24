@@ -15,6 +15,27 @@ use std::thread;
 const SAMPLE_SERVER: &str = "wss://mpp.c30.life";
 const CACHE_APP_NAME: &str = "kazumidiplayer";
 
+/// The voice limit both CSynth engines publish to the settings UI. The key
+/// must differ from the Piano engine's `voice_limit`: setting values are
+/// shared between engines by key, and 0 means unlimited only there.
+pub const VOICE_LIMIT_SETTING: crate::audio_engine::EngineSettingDef =
+    crate::audio_engine::EngineSettingDef {
+        key: "csynth_voice_limit",
+        label: "Voice Limit",
+        help: "Most voices CSynth plays at once, fading releases included. Over the limit, released notes are cut first, then held notes no louder than the new one. Lower uses less CPU on dense MIDIs.",
+        kind: crate::audio_engine::EngineSettingKind::U32Range {
+            min: 1,
+            max: csynth::MAX_VOICES as u32,
+        },
+        default: crate::audio_engine::EngineSettingValue::U32(csynth::DEFAULT_VOICES as u32),
+    };
+
+/// A message from the stream handle to the audio callback.
+enum StreamMsg {
+    Midi(u32),
+    VoiceLimit(u32),
+}
+
 /// A MIDI short message decoded into what CSynth needs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SynthEvent {
@@ -203,7 +224,7 @@ struct Renderer {
     piano: PianoProcessor,
     midi: MidiState,
     limiter: Limiter,
-    rx: Receiver<u32>,
+    rx: Receiver<StreamMsg>,
     stats: Arc<StreamStats>,
     /// Smoothed render load, published into `stats` after every quantum.
     load: f32,
@@ -219,8 +240,13 @@ impl Renderer {
     fn render_quantum(&mut self) {
         let now = self.piano.frame as f64;
         for msg in self.rx.try_iter() {
-            if let Some(event) = decode(msg) {
-                self.midi.apply(&mut self.piano, now, event);
+            match msg {
+                StreamMsg::Midi(data) => {
+                    if let Some(event) = decode(data) {
+                        self.midi.apply(&mut self.piano, now, event);
+                    }
+                }
+                StreamMsg::VoiceLimit(limit) => self.piano.set_voice_limit(limit as usize),
             }
         }
         let started = std::time::Instant::now();
@@ -279,7 +305,7 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
 
 pub struct CSynthStream {
     /// Messages for the audio callback, applied at the next quantum.
-    tx: Sender<u32>,
+    tx: Sender<StreamMsg>,
     /// Stats the audio callback publishes (see [`StreamStats`]).
     stats: Arc<StreamStats>,
     /// Dropping this ends the thread that owns the (non-Send) cpal stream.
@@ -313,7 +339,12 @@ impl CSynthStream {
     }
 
     pub fn send(&self, data: u32) {
-        let _ = self.tx.send(data);
+        let _ = self.tx.send(StreamMsg::Midi(data));
+    }
+
+    /// Most voices sounding at once, applied at the next quantum.
+    pub fn set_voice_limit(&self, limit: u32) {
+        let _ = self.tx.send(StreamMsg::VoiceLimit(limit));
     }
 
     /// Voices sounding after the last rendered quantum.
@@ -425,6 +456,11 @@ impl CSynthPrerender {
     /// S16 Clipping: bypass this engine's own output limiter.
     pub fn set_limiter_bypassed(&mut self, bypassed: bool) {
         self.limiter_bypassed = bypassed;
+    }
+
+    /// Most voices sounding at once.
+    pub fn set_voice_limit(&mut self, limit: u32) {
+        self.piano.set_voice_limit(limit as usize);
     }
 
     /// Apply a message at the current render position.
@@ -617,11 +653,10 @@ mod tests {
         assert_eq!(engine.piano.stats.releasing, 1);
     }
 
-    #[test]
-    fn realtime_callback_holds_notes_until_pedal_up() {
+    fn test_renderer() -> (Sender<StreamMsg>, Renderer) {
         let engine = test_engine();
         let (tx, rx) = mpsc::channel();
-        let mut renderer = Renderer {
+        let renderer = Renderer {
             piano: engine.piano,
             midi: MidiState::default(),
             limiter: engine.limiter,
@@ -634,15 +669,58 @@ mod tests {
             interleaved: Vec::with_capacity(QUANTUM * 2),
             pos: QUANTUM,
         };
+        (tx, renderer)
+    }
+
+    /// Note-ons for `count` different keys.
+    fn chord(count: u32) -> impl Iterator<Item = u32> {
+        (0..count).map(|i| 0x90 | (30 + i) << 8 | 100 << 16)
+    }
+
+    #[test]
+    fn prerender_voice_limit_caps_polyphony_and_can_be_raised() {
+        let mut engine = test_engine();
+        engine.set_voice_limit(8);
+        chord(40).for_each(|msg| engine.send(msg));
+        // Long enough for the voices that were cut to fade out.
+        render_quanta(&mut engine, 120);
+        assert_eq!(engine.polyphony(), 8);
+        engine.set_voice_limit(64);
+        chord(40).for_each(|msg| engine.send(msg));
+        render_quanta(&mut engine, 120);
+        assert_eq!(engine.polyphony(), 40);
+    }
+
+    #[test]
+    fn realtime_voice_limit_cuts_sounding_voices() {
+        let (tx, mut renderer) = test_renderer();
+        let mut out = [0.0; QUANTUM * 2];
+        for msg in chord(40) {
+            tx.send(StreamMsg::Midi(msg)).unwrap();
+        }
+        for _ in 0..4 {
+            renderer.fill(&mut out, 2);
+        }
+        assert_eq!(renderer.stats.polyphony(), 40);
+        tx.send(StreamMsg::VoiceLimit(8)).unwrap();
+        for _ in 0..120 {
+            renderer.fill(&mut out, 2);
+        }
+        assert_eq!(renderer.stats.polyphony(), 8);
+    }
+
+    #[test]
+    fn realtime_callback_holds_notes_until_pedal_up() {
+        let (tx, mut renderer) = test_renderer();
         let mut out = [0.0; QUANTUM * 2];
         for msg in [cc(0, 64, 127), on(0), on(0), off(0), off(0)] {
-            tx.send(msg).unwrap();
+            tx.send(StreamMsg::Midi(msg)).unwrap();
         }
         for _ in 0..120 {
             renderer.fill(&mut out, 2);
         }
         assert!(out.iter().any(|v: &f32| v.abs() > 0.01));
-        tx.send(cc(0, 64, 0)).unwrap();
+        tx.send(StreamMsg::Midi(cc(0, 64, 0))).unwrap();
         for _ in 0..120 {
             renderer.fill(&mut out, 2);
         }
