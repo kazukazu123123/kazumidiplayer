@@ -414,7 +414,7 @@ impl PlayerHandle {
     }
 
     /// S16 Clipping: no limiter, samples past full scale wrap around.
-    /// Only prerender engines honor it.
+    /// CSynth and the prerender engines honor it.
     pub fn set_s16_clipping(&self, enabled: bool) {
         let _ = self.tx_command.send(PlayerCommand::SetS16Clipping(enabled));
     }

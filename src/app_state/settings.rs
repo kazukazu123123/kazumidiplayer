@@ -31,7 +31,7 @@ pub struct Settings {
     pub pitch_bend_multiplier: u8, // 1-127 (semitones)
     pub unlimited_output_enabled: bool,
     /// S16 Clipping: no limiter, wrap-around overflow instead
-    /// (prerender engines only).
+    /// (CSynth and the prerender engines).
     pub s16_clipping_enabled: bool,
     pub midi_ev_buffer_size: u32,
     /// 0 = legacy/no buffer, 1 = buffered slowdown, 2 = buffered catch-up.

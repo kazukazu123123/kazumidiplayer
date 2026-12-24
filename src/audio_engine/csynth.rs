@@ -4,6 +4,7 @@ use super::{AudioEngine, EngineSettingDef, EngineSettingValue, OpenOptions};
 impl AudioEngine for CSynthStream {
     const LABEL: &'static str = "CSynth";
     const PLAYS_SOUNDFONTS: bool = true;
+    const S16_CLIPPING: bool = true;
 
     /// Loads the SoundFonts, or the piano samples, possibly downloading them first.
     fn open(options: &OpenOptions) -> Result<Self, String> {
@@ -26,6 +27,10 @@ impl AudioEngine for CSynthStream {
 
     fn render_load(&self) -> Option<f32> {
         Some(CSynthStream::render_load(self))
+    }
+
+    fn set_limiter_bypassed(&mut self, bypassed: bool) {
+        CSynthStream::set_limiter_bypassed(self, bypassed);
     }
 
     const SETTINGS: &'static [EngineSettingDef] = &[VOICE_LIMIT_SETTING];

@@ -64,6 +64,13 @@ fn load_font(path: &Path) -> Result<Font, String> {
 enum StreamMsg {
     Midi(u32),
     VoiceLimit(u32),
+    LimiterBypassed(bool),
+}
+
+/// S16 Clipping: a sample past full scale wraps around to the other end,
+/// like the old s16 output.
+fn wrap(sample: f32) -> f32 {
+    (sample + 1.0).rem_euclid(2.0) - 1.0
 }
 
 /// A MIDI short message decoded into what CSynth needs.
@@ -254,6 +261,7 @@ struct Renderer {
     piano: PianoProcessor,
     midi: MidiState,
     limiter: Limiter,
+    limiter_bypassed: bool,
     rx: Receiver<StreamMsg>,
     stats: Arc<StreamStats>,
     /// Smoothed render load, published into `stats` after every quantum.
@@ -277,6 +285,7 @@ impl Renderer {
                     }
                 }
                 StreamMsg::VoiceLimit(limit) => self.piano.set_voice_limit(limit as usize),
+                StreamMsg::LimiterBypassed(bypassed) => self.limiter_bypassed = bypassed,
             }
         }
         let started = std::time::Instant::now();
@@ -289,7 +298,11 @@ impl Renderer {
             self.interleaved.push(self.left[i]);
             self.interleaved.push(self.right[i]);
         }
-        self.limiter.process(&mut self.interleaved);
+        if self.limiter_bypassed {
+            self.interleaved.iter_mut().for_each(|s| *s = wrap(*s));
+        } else {
+            self.limiter.process(&mut self.interleaved);
+        }
         self.pos = 0;
     }
 
@@ -377,6 +390,11 @@ impl CSynthStream {
         let _ = self.tx.send(StreamMsg::VoiceLimit(limit));
     }
 
+    /// S16 Clipping: bypass the output limiter, from the next quantum on.
+    pub fn set_limiter_bypassed(&self, bypassed: bool) {
+        let _ = self.tx.send(StreamMsg::LimiterBypassed(bypassed));
+    }
+
     /// Voices sounding after the last rendered quantum.
     pub fn polyphony(&self) -> u32 {
         self.stats.polyphony()
@@ -411,6 +429,7 @@ fn open(
         piano,
         midi: MidiState::default(),
         limiter: csynth::output_limiter(rate),
+        limiter_bypassed: false,
         rx,
         stats: stats.clone(),
         load: 0.0,
@@ -509,12 +528,7 @@ impl CSynthPrerender {
         for (l, r) in left.chunks_mut(QUANTUM).zip(right.chunks_mut(QUANTUM)) {
             self.piano.process(l, r);
             if self.limiter_bypassed {
-                // S16 Clipping: no limiter; samples past full scale wrap
-                // around to the other end, like the old s16 output.
-                for (l, r) in l.iter_mut().zip(r.iter_mut()) {
-                    *l = (*l + 1.0).rem_euclid(2.0) - 1.0;
-                    *r = (*r + 1.0).rem_euclid(2.0) - 1.0;
-                }
+                l.iter_mut().chain(r).for_each(|s| *s = wrap(*s));
             } else {
                 self.interleaved.clear();
                 for i in 0..QUANTUM {
@@ -680,6 +694,7 @@ mod tests {
             piano: engine.piano,
             midi: MidiState::default(),
             limiter: engine.limiter,
+            limiter_bypassed: false,
             rx,
             stats: Arc::new(StreamStats::default()),
             load: 0.0,
@@ -817,6 +832,30 @@ mod tests {
             renderer.fill(&mut out, 2);
         }
         assert_eq!(renderer.stats.polyphony(), 8);
+    }
+
+    #[test]
+    fn realtime_s16_clipping_wraps_instead_of_limiting() {
+        // The first quantum of a chord far over full scale, before CSynth's
+        // automatic gain has turned it down.
+        let render = |bypassed| {
+            let (tx, mut renderer) = test_renderer();
+            tx.send(StreamMsg::LimiterBypassed(bypassed)).unwrap();
+            for msg in chord(40) {
+                tx.send(StreamMsg::Midi(msg)).unwrap();
+            }
+            let mut out = [0.0f32; QUANTUM * 2];
+            renderer.fill(&mut out, 2);
+            (out, renderer.left)
+        };
+        let (limited, _) = render(false);
+        assert!(limited.iter().all(|v| (0.0..=1.0).contains(v)));
+        let (wrapped, mix) = render(true);
+        assert!(mix.iter().any(|&v| v > 1.0));
+        for (frame, &v) in wrapped.chunks(2).zip(&mix) {
+            assert_eq!(frame[0], wrap(v));
+        }
+        assert!(wrapped.iter().any(|&v| v < 0.0));
     }
 
     #[test]

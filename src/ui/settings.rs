@@ -832,11 +832,11 @@ pub fn draw_settings_overlay(
                 == crate::audio_engine::RenderMode::Prerender;
             let ev_bypassed = *unlimited_output || prerender_engine;
 
-            // S16 Clipping Toggle (prerender engines only)
+            // S16 Clipping Toggle (engines with a limiter to skip)
             let y = layout.next(30.0);
             tips.push((
                 Rect::new(column_x, sy(y), column_width, 30.0),
-                "Reproduce the old 16-bit output: no limiter, so samples past full scale wrap around and heavy parts fuzz and hiss. Only prerender engines have a limiter to skip.",
+                "Reproduce the old 16-bit output: no limiter, so samples past full scale wrap around and heavy parts fuzz and hiss. Works with CSynth and the prerender engines.",
             ));
             let s16_clipping_rect = Rect::new(column_x, sy(y), column_width.min(240.0), 30.0);
             if is_visible(s16_clipping_rect.y, s16_clipping_rect.height) {
@@ -845,7 +845,7 @@ pub fn draw_settings_overlay(
                     s16_clipping_rect,
                     "S16 Clipping",
                     s16_clipping_animation,
-                    prerender_engine,
+                    crate::audio_engine::EngineSelection::from_index(*audio_engine).s16_clipping(),
                     eased_t,
                     click_pos,
                     Some(mouse_world_pos),

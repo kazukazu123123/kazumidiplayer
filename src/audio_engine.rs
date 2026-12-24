@@ -94,6 +94,11 @@ pub trait AudioEngine: Send + 'static {
     /// UI offers to choose them only then.
     const PLAYS_SOUNDFONTS: bool = false;
 
+    /// Whether a realtime engine honors S16 Clipping, i.e. implements
+    /// [`set_limiter_bypassed`](Self::set_limiter_bypassed) and wraps what
+    /// overflows. Prerender engines always do, through the session.
+    const S16_CLIPPING: bool = false;
+
     /// Open the engine. Runs on a background thread, so it may block
     /// (e.g. while samples download).
     fn open(options: &OpenOptions) -> Result<Self, String>
@@ -144,8 +149,8 @@ pub trait AudioEngine: Send + 'static {
     }
 
     /// Bypass the engine's own output limiter, for S16 Clipping. Some
-    /// prerender engines run a second limiter inside the synth; engines
-    /// without one ignore this.
+    /// prerender engines run a second limiter inside the synth, and some
+    /// realtime ones limit their output; engines without one ignore this.
     fn set_limiter_bypassed(&mut self, bypassed: bool) {
         let _ = bypassed;
     }
@@ -164,6 +169,7 @@ pub struct EngineDef {
     render_mode: RenderMode,
     settings: &'static [EngineSettingDef],
     plays_soundfonts: bool,
+    s16_clipping: bool,
     open: OpenFn,
 }
 
@@ -176,6 +182,7 @@ pub const fn register<E: AudioEngine>() -> EngineDef {
         render_mode: E::RENDER_MODE,
         settings: E::SETTINGS,
         plays_soundfonts: E::PLAYS_SOUNDFONTS,
+        s16_clipping: E::S16_CLIPPING || matches!(E::RENDER_MODE, RenderMode::Prerender),
         open: |options| E::open(options).map(|e| Arc::new(Mutex::new(e)) as SharedEngine),
     }
 }
@@ -283,6 +290,11 @@ impl EngineSelection {
     /// Whether the selected engine plays chosen SoundFonts.
     pub fn plays_soundfonts(self) -> bool {
         ENGINES[self.0].plays_soundfonts
+    }
+
+    /// Whether S16 Clipping does anything with the selected engine.
+    pub fn s16_clipping(self) -> bool {
+        ENGINES[self.0].s16_clipping
     }
 
     pub fn start(self, options: OpenOptions) -> Receiver<Result<OutputStream, String>> {
