@@ -185,6 +185,7 @@ pub(super) fn run(
                     }
                     midi_ev_fifo.clear();
                     player.reset_playback_state();
+                    player.send_channel_setup(0);
                     player.state = PlayerState::Stopped;
                     player.seek_position_ns = 0;
                     player.reset_tracks();
@@ -204,6 +205,7 @@ pub(super) fn run(
 
                     midi_ev_fifo.clear();
                     player.reset_playback_state();
+                    player.send_channel_setup(latest_pos);
                     player.seek_position_ns = latest_pos;
                     applied_speed = read_speed(&playback_speed_clone);
                     playback_base_ns = latest_pos;
@@ -366,6 +368,7 @@ pub(super) fn run(
                     player.send_all_notes_off();
                     player.stream = stream;
                     player.reset_playback_state();
+                    player.send_channel_setup(player.seek_position_ns);
                     // The clock source changed with the output.
                     *lock_mutex(&position_anchor_clone) = None;
                     // Re-apply S16 Clipping and the engine settings to the new output.

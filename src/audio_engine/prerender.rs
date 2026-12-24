@@ -1221,6 +1221,14 @@ impl Tracks {
         }
     }
 
+    /// Messages that set the channels up as they are at `position_ns`.
+    fn setup_at(&self, position_ns: u64) -> Vec<u32> {
+        let tick = ns_to_tick(unsafe { &*self.data.as_ptr() }, position_ns);
+        self.note_index
+            .as_ref()
+            .map_or_else(Vec::new, |index| index.setup_before(tick))
+    }
+
     /// Append every channel message before `end_ns` as `(song ns, message)`,
     /// in (tick, track) order. Without `with_ns` the times are left 0.
     ///
@@ -1488,8 +1496,12 @@ fn render_loop(shared: Arc<Shared>, mut render: RenderFn) {
                     thin_armed = false;
                     prev_buffered = None;
                     drain_rate = 0.0;
+                    // The synth's instruments and volumes are those of the
+                    // audio rendered last, not of where this run starts.
+                    let setup = tracks.as_ref().map(|t| t.setup_at(base_ns));
                     msgs = reset_messages()
                         .into_iter()
+                        .chain(setup.unwrap_or_default())
                         .chain(bend_override.initial())
                         .map(|m| (0, m))
                         .collect();
@@ -1550,6 +1562,7 @@ fn render_loop(shared: Arc<Shared>, mut render: RenderFn) {
                 // and silence what was sounding instead.
                 if let Some(t) = tracks.as_mut() {
                     *t = Tracks::seek(t.data.clone(), skip_ns, t.note_index.clone());
+                    msgs.extend(t.setup_at(skip_ns).into_iter().map(|m| (0, m)));
                 }
                 skip = SkipFilter::new();
                 msgs.extend((0..16u32).map(|ch| (0, 0xB0 | ch | 123 << 8)));

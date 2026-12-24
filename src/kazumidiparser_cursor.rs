@@ -323,6 +323,86 @@ pub unsafe fn count_note_ons_before(data: &KazuMIDIParserData, target_tick: u32)
 /// events per track.
 pub struct NoteOnIndex {
     tracks: Vec<Vec<NoteBlock>>,
+    /// Every message [`ChannelSetup`] follows, as `(tick, message)` in
+    /// playing order.
+    setup: Vec<(u32, u32)>,
+    /// The channels before the first of them: the defaults of whatever the
+    /// song sets at some point, and nothing for what it never touches.
+    initial_setup: [ChannelSetup; 16],
+}
+
+/// What a channel plays its notes with: instrument, volume, pan and
+/// expression. `None` is what the song never sets.
+#[derive(Clone, Copy, Default)]
+struct ChannelSetup {
+    /// Bank select, MSB and LSB.
+    bank: [Option<u8>; 2],
+    program: Option<u8>,
+    /// The bank selected when `program` was. A later bank select only counts
+    /// from the next program change on.
+    program_bank: [Option<u8>; 2],
+    volume: Option<u8>,
+    pan: Option<u8>,
+    expression: Option<u8>,
+}
+
+impl ChannelSetup {
+    /// Whether `status` with first data byte `p1` is something it follows.
+    fn follows(status: u8, p1: u8) -> bool {
+        match status & 0xF0 {
+            0xC0 => true,
+            0xB0 => matches!(p1, 0 | 32 | 7 | 10 | 11),
+            _ => false,
+        }
+    }
+
+    fn apply(&mut self, msg: u32) {
+        let (p1, p2) = ((msg >> 8) as u8, (msg >> 16) as u8);
+        if msg & 0xF0 == 0xC0 {
+            self.program = Some(p1);
+            self.program_bank = self.bank;
+            return;
+        }
+        match p1 {
+            0 => self.bank[0] = Some(p2),
+            32 => self.bank[1] = Some(p2),
+            7 => self.volume = Some(p2),
+            10 => self.pan = Some(p2),
+            11 => self.expression = Some(p2),
+            _ => {}
+        }
+    }
+
+    /// The General MIDI defaults of everything set here.
+    fn defaults(&self) -> Self {
+        let bank = self.bank.map(|b| b.and(Some(0)));
+        Self {
+            bank,
+            program: self.program.and(Some(0)),
+            program_bank: bank,
+            volume: self.volume.and(Some(100)),
+            pan: self.pan.and(Some(64)),
+            expression: self.expression.and(Some(127)),
+        }
+    }
+
+    /// Append the messages that bring `channel` here.
+    fn messages(&self, channel: u32, out: &mut Vec<u32>) {
+        let cc = |controller: u32, value: Option<u8>| {
+            value.map(|v| 0xB0 | channel | controller << 8 | (v as u32) << 16)
+        };
+        let bank = |[msb, lsb]: [Option<u8>; 2]| cc(0, msb).into_iter().chain(cc(32, lsb));
+        if let Some(program) = self.program {
+            out.extend(bank(self.program_bank));
+            out.push(0xC0 | channel | (program as u32) << 8);
+        }
+        if self.program.is_none() || self.bank != self.program_bank {
+            out.extend(bank(self.bank));
+        }
+        out.extend(cc(7, self.volume));
+        out.extend(cc(10, self.pan));
+        out.extend(cc(11, self.expression));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -353,6 +433,7 @@ impl NoteOnIndex {
     ///   alive and immutable for the scan (the owning `Arc` does).
     pub unsafe fn build(data: &KazuMIDIParserData) -> NoteOnIndex {
         let mut tracks = Vec::with_capacity(data.header.tracks as usize);
+        let mut setup = Vec::new();
         for t in 0..data.header.tracks {
             let mut blocks = Vec::new();
             let Some(mut cursor) = (unsafe { init_track_cursor(data, t) }) else {
@@ -380,10 +461,44 @@ impl NoteOnIndex {
                 if !cursor.is_tempo && cursor.status & 0xF0 == 0x90 && cursor.param2 > 0 {
                     note_ons += 1;
                 }
+                if !cursor.is_tempo && ChannelSetup::follows(cursor.status, cursor.param1) {
+                    let msg = cursor.status as u32
+                        | (cursor.param1 as u32) << 8
+                        | (cursor.param2 as u32) << 16;
+                    setup.push((cursor.abs_tick, msg));
+                }
             }
             tracks.push(blocks);
         }
-        NoteOnIndex { tracks }
+        // Stable, so messages of one tick stay in track order.
+        setup.sort_by_key(|&(tick, _)| tick);
+        setup.shrink_to_fit();
+        let mut touched = [ChannelSetup::default(); 16];
+        for &(_, msg) in &setup {
+            touched[(msg & 0x0F) as usize].apply(msg);
+        }
+        NoteOnIndex {
+            tracks,
+            setup,
+            initial_setup: touched.map(|channel| channel.defaults()),
+        }
+    }
+
+    /// Messages that bring every channel's instrument, volume, pan and
+    /// expression to where playing up to `target_tick` (not included) would
+    /// have. A jump skips the events that set them, and a freshly opened
+    /// synth never heard them.
+    pub fn setup_before(&self, target_tick: u32) -> Vec<u32> {
+        let end = self.setup.partition_point(|&(tick, _)| tick < target_tick);
+        let mut channels = self.initial_setup;
+        for &(_, msg) in &self.setup[..end] {
+            channels[(msg & 0x0F) as usize].apply(msg);
+        }
+        let mut msgs = Vec::new();
+        for (channel, setup) in channels.iter().enumerate() {
+            setup.messages(channel as u32, &mut msgs);
+        }
+        msgs
     }
 
     /// Seek a cursor to the first event at or after `target_tick`
@@ -894,6 +1009,50 @@ mod tests {
             );
         }
         assert_eq!(unsafe { index.count_before(raw, u32::MAX) }, NOTES as u64);
+    }
+
+    /// Jumping must leave the channels as playing up to there would:
+    /// the instrument with the bank it was selected in, and defaults for
+    /// what the song only sets later.
+    #[test]
+    fn setup_before_follows_programs_and_controllers() {
+        let first: &[u8] = &[
+            0x00, 0xB0, 0, 8, // Bank 8, then program 40 at tick 0.
+            0x00, 0xC0, 40, //
+            0x64, 0xB0, 0, 9, // Tick 100: bank 9, not yet used.
+            0x64, 0xC0, 41, // Tick 200: program 41, in bank 9.
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let second: &[u8] = &[
+            0x64, 0xB1, 7, 50, // Tick 100: channel 2's volume.
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let mut file: Vec<u8> = b"MThd".to_vec();
+        file.extend_from_slice(&6u32.to_be_bytes());
+        for v in [1u16, 2, 480] {
+            file.extend_from_slice(&v.to_be_bytes());
+        }
+        for track in [first, second] {
+            file.extend_from_slice(b"MTrk");
+            file.extend_from_slice(&(track.len() as u32).to_be_bytes());
+            file.extend_from_slice(track);
+        }
+        let path = std::env::temp_dir().join("kazumidiplayer_setup_test.mid");
+        std::fs::write(&path, &file).unwrap();
+        let data = MIDIPlayerData::parse(&path, 1, None, None).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let index = unsafe { NoteOnIndex::build(&*data.as_ptr()) };
+
+        let bank = |v: u32| 0xB0 | v << 16;
+        let program = |v: u32| 0xC0 | v << 8;
+        let volume = |v: u32| 0xB1 | 7 << 8 | v << 16;
+        assert_eq!(index.setup_before(0), [bank(0), program(0), volume(100)]);
+        assert_eq!(index.setup_before(100), [bank(8), program(40), volume(100)]);
+        assert_eq!(
+            index.setup_before(200),
+            [bank(8), program(40), bank(9), volume(50)]
+        );
+        assert_eq!(index.setup_before(201), [bank(9), program(41), volume(50)]);
     }
 
     /// Seeking through the block index must land on the same event

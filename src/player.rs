@@ -635,6 +635,19 @@ impl MIDIPlayer {
         }
     }
 
+    /// Give the channels the instruments, volumes and pans they have at
+    /// `position_ns`, after a jump there or on a freshly opened output.
+    fn send_channel_setup(&mut self, position_ns: u64) {
+        let (Some(data), Some(index), Some(stream)) = (&self.data, &self.note_index, &self.stream)
+        else {
+            return;
+        };
+        let tick = ns_to_tick(unsafe { &*data.as_ptr() }, position_ns);
+        for msg in index.setup_before(tick) {
+            stream.send_direct_data(msg);
+        }
+    }
+
     pub fn send_pitch_bend_range_override(&mut self) {
         let multiplier = self
             .pitch_bend_multiplier
